@@ -2,7 +2,23 @@
 
 ### `OBSCURA_ALLOW_PRIVATE_NETWORK`
 
-Allow fetches to loopback (`127.0.0.0/8`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and link-local (`169.254.0.0/16`, including the `169.254.169.254` cloud-metadata endpoint) addresses. The deny-set also covers the unspecified address (`0.0.0.0` / `::`), IPv6 unique-local (`fc00::/7`), and any IPv4-mapped form of the above. Off by default to block SSRF.
+Allow fetches to addresses in the SSRF deny-set. Off by default to block SSRF. The deny-set is defined once, in `is_forbidden_ip` (`crates/obscura-ssrf/src/lib.rs`), and covers:
+
+| Kind | Ranges |
+| --- | --- |
+| Loopback and unspecified | `127.0.0.0/8`, `0.0.0.0/8`, `::1`, `::` |
+| Private (RFC 1918) | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` |
+| Shared address space (RFC 6598, CGNAT) | `100.64.0.0/10`, which includes Tailscale addresses and the `100.100.100.200` cloud-metadata endpoint |
+| Link-local | `169.254.0.0/16` (including the `169.254.169.254` cloud-metadata endpoint), `fe80::/10` |
+| IPv6 unique-local | `fc00::/7` |
+| Multicast and broadcast | `224.0.0.0/4`, `255.255.255.255`, `ff00::/8` |
+| Documentation and benchmarking | `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `2001:db8::/32`, `3fff::/20` |
+| Other special-purpose IPv4 | `192.0.0.0/24` except `192.0.0.9` and `192.0.0.10`, `192.88.99.0/24`, `240.0.0.0/4` |
+| Other special-purpose IPv6 | `100::/64` (discard-only), `64:ff9b:1::/48` (local-use NAT64) |
+
+IPv6 addresses that embed an IPv4 address are unwrapped and the IPv4 address is checked against the rows above: IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo (`2001::/32`, server or client address).
+
+A target on a Tailscale or other CGNAT address therefore needs this setting, just like one on a private LAN address.
 
 The guard validates at DNS-resolution time as well as on literal hosts, so a public hostname that resolves to a forbidden address is rejected at connect time (DNS-rebinding safe), not just hosts written as raw IPs.
 
@@ -147,6 +163,22 @@ OBSCURA_SHOT_W=1440 OBSCURA_SHOT_H=1000 \
   obscura fetch https://example.com --screenshot page.png
 ```
 
+## WebGL preview
+
+These variables affect Linux builds compiled with `native-webgl`. The tested
+preview archive is Linux x86-64 only; standard archives do not include the
+feature. See
+[WebGL preview](WebGL-preview.md) for the archive layout and a working command.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `OBSCURA_WEBGL_ENABLE` | Unset | Set to exactly `1` to allow `canvas.getContext('webgl')` to start the helper. |
+| `OBSCURA_WEBGL_HELPER` | Unset | Path to the `obscura-webgl-helper` executable. |
+| `OBSCURA_WEBGL_RUNTIME_DIR` | Unset | Directory containing the bundled ANGLE/SwiftShader libraries. |
+
+Without the helper, runtime, or working sandbox, WebGL context creation
+returns `null`. Set the variables before starting the Obscura process.
+
 ## Stealth and identity
 
 These tune the browser identity the engine presents so it stays internally consistent. See [Configure stealth and proxies](Configure-stealth-and-proxies.md) for the full picture.
@@ -262,7 +294,7 @@ V8 flags are passed via `--v8-flags`, not environment variables:
 obscura --v8-flags "--max-old-space-size=2048 --expose-gc" serve
 ```
 
-Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size` on 64-bit systems. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
+Defaults are `--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072` on 64-bit systems. The last one keeps V8 from baseline-compiling a small page's functions in the background, where the page is gone before the code is used; pass `--baseline-batch-compilation-threshold=4096` to restore V8's own default. In the current V8, `--optimize-for-size` overrides the requested semi-space cap to **1 MiB**, not 4 MiB. The old-generation ceiling remains 4 GB.
 
 User flags are appended after the defaults, but V8 applies flag implications afterwards. To change the young-generation cap, also disable size optimization, for example `obscura --v8-flags "--no-optimize-for-size --max-semi-space-size=8" serve`. This can reduce GC CPU at the cost of more memory; measure the complete workload before adopting it. Use `--v8-flags "--print-flag-values"` to inspect the effective settings after V8 initialization.
 
