@@ -4889,6 +4889,26 @@ async fn fetch_url_inner(
     let allow_private_network = http_client
         .as_ref()
         .is_some_and(|client| client.allow_private_network);
+    // data: URLs carry their own bytes: answer locally like Chrome (200, basic, the
+    // URL's media type) instead of rejecting them at the http(s) gate below.
+    // shortcut: emits no CDP network event or interception for data: fetches; add them if a client needs it.
+    if url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
+        let decoded = data_url::DataUrl::process(&url).ok().and_then(|data| {
+            let content_type = data.mime_type().to_string();
+            data.decode_to_vec().ok().map(|(bytes, _)| (content_type, bytes))
+        });
+        return Ok(match decoded {
+            Some((content_type, bytes)) => serde_json::json!({
+                "status": 200,
+                "url": url,
+                "headers": { "content-type": content_type },
+                "bodyBase64": BASE64.encode(&bytes),
+            }),
+            // Chrome rejects a malformed data: URL with a TypeError, not an abort.
+            None => serde_json::json!({ "status": 0, "url": url, "corsBlocked": true, "corsError": "Invalid data URL" }),
+        }
+        .to_string());
+    }
     // Same rule as the rewrite below: a URL the gate cannot parse is one it
     // cannot check, so it never reaches the transport.
     let gate_error = match url::Url::parse(&url) {

@@ -9362,7 +9362,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   overrideMimeType(mime) { this.#overrideMime = mime; }
 
   send(body) {
-    if (this.#readyState !== 1) return;
+    if (this.#readyState !== 1) {
+      throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+    }
     if (this.#aborted) return;
 
     const xhr = this;
@@ -17001,11 +17003,12 @@ function _serializeFrameMessage(data, transferIndexes) {
   // throws for an unclonable value, rather than arriving silently as null.
   try {
     if (!transferIndexes) {
-      json = JSON.stringify({ v: data === undefined ? null : data });
+      // Top-level undefined omits "v", so receivers read packet.v === undefined, as in Chrome.
+      json = JSON.stringify({ v: data });
     } else {
       const paths = new WeakMap();
       const references = [];
-      const packet = { v: data === undefined ? null : data };
+      const packet = { v: data };
       paths.set(packet, []);
       json = JSON.stringify(packet, function (key, value) {
         const path = paths.has(this) ? paths.get(this).concat(key) : [];
@@ -17035,6 +17038,11 @@ function _postMessageTargetOrigin(value) {
   if (value === '*' || value === '/') return value;
   try { return new URL(value).origin; }
   catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
+}
+
+// Chrome rejects window.postMessage() with no arguments; challenge scripts probe for it.
+function _requirePostMessageArgument(count) {
+  if (count < 1) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
 }
 
 function _sendContextMessage(contextId, data, targetOrigin, transfer) {
@@ -17261,6 +17269,7 @@ function _frameWindowFor(frameId) {
   const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
   const contextId = __obscuraCore.ops.op_frame_context(frameId);
   const post = _markNative(function (data, targetOrigin, transfer) {
+    _requirePostMessageArgument(arguments.length);
     _sendContextMessage(contextId, data, targetOrigin, transfer);
   });
   const win = new Proxy(real, {
@@ -17342,6 +17351,7 @@ function _windowForContext(contextId) {
 // is for.
 class _RemoteWindow {
   postMessage(data, targetOrigin, transfer) {
+    _requirePostMessageArgument(arguments.length);
     _sendContextMessage(_remoteContextId(this), data, targetOrigin, transfer);
   }
   get self() { return this.closed ? null : this; }
@@ -18393,20 +18403,25 @@ _markNative(HTMLCanvasElement.prototype.toDataURL);
 _markNative(HTMLCanvasElement.prototype.toBlob);
 
 Element.prototype.attachShadow = function attachShadow(opts) {
+  // Error types and messages match Chrome: challenge scripts compare them.
+  if (this == null || this.nodeType !== 1 || this._nid === undefined) throw new TypeError('Illegal invocation');
+  if (arguments.length < 1) {
+    throw new TypeError("Failed to execute 'attachShadow' on 'Element': 1 argument required, but only 0 present.");
+  }
   var _mode = opts == null ? undefined : opts.mode;
   if (_mode !== 'open' && _mode !== 'closed') {
-    throw new TypeError('Failed to execute attachShadow on Element: the mode value is not a valid ShadowRootMode.');
+    throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit': The provided value '" + _mode + "' is not a valid enum value of type ShadowRootMode.");
   }
   var _ln = (this.localName || '').toLowerCase();
   if (!globalThis.__obscura_shadowHostNames.has(_ln) && _ln.indexOf('-') === -1) {
-    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
+    throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
   }
   if (__obscuraCore.ops.op_shadow_root_info(this._nid, _realmFrameId)) {
-    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+    throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
   }
   const rootNid = __obscuraCore.ops.op_shadow_attach(this._nid, _mode, _realmFrameId);
   if (rootNid < 0) {
-    throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
+    throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
   }
   const shadow = new ShadowRoot(rootNid, this, opts);
   _treeMutationEpoch++;
@@ -18944,6 +18959,7 @@ globalThis.stop = function() {}; _markNative(globalThis.stop);
 // Same realm, so this needs no host round trip; it is queued as a task because
 // postMessage never delivers synchronously.
 globalThis.postMessage = function(data, targetOrigin, transfer) {
+  _requirePostMessageArgument(arguments.length);
   _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);
 };
 _markNative(globalThis.postMessage);
@@ -20739,6 +20755,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   if (globalThis.__obscura_initialFrame) {
     delete globalThis.__obscura_initialFrame;
     globalThis.postMessage = _markNative(function postMessage(data, targetOrigin, transfer) {
+      _requirePostMessageArgument(arguments.length);
       if (!__obscuraCore.ops.op_relay_initial_frame_message(
           globalThis, _realmFrameId, data, targetOrigin, transfer)) {
         _sendRealmMessage(_realmFrameId, data, targetOrigin, transfer);

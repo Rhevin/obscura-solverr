@@ -8110,6 +8110,71 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn window_post_message_requires_an_argument() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("post-message-arity", r#"
+            globalThis.__received = [];
+            addEventListener('message', e => __received.push(e.data === undefined ? 'undefined' : e.data));
+            try { postMessage(); globalThis.__thrown = 'none'; }
+            catch (e) { globalThis.__thrown = e.constructor.name + ': ' + e.message; }
+            postMessage(undefined, '*');
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("[__thrown, __received]").unwrap(),
+            serde_json::json!([
+                "TypeError: Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.",
+                ["undefined"]
+            ])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn attach_shadow_errors_match_chrome() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        let got = rt.evaluate(r#"(() => {
+            const err = f => { try { f(); return 'none'; } catch (e) { return e.name + ': ' + e.message; } };
+            const host = document.createElement('div');
+            host.attachShadow({ mode: 'closed' });
+            return [
+                err(() => Element.prototype.attachShadow.call({}, { mode: 'open' })),
+                err(() => document.createElement('div').attachShadow()),
+                err(() => host.attachShadow({ mode: 'closed' })),
+                err(() => document.createElement('img').attachShadow({ mode: 'open' })),
+            ];
+        })()"#).unwrap();
+        assert_eq!(got, serde_json::json!([
+            "TypeError: Illegal invocation",
+            "TypeError: Failed to execute 'attachShadow' on 'Element': 1 argument required, but only 0 present.",
+            "NotSupportedError: Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.",
+            "NotSupportedError: Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
+        ]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_reads_data_urls_and_xhr_send_requires_open() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("data-fetch", r#"
+            globalThis.__out = null;
+            (async () => {
+                const a = await fetch('data:,');
+                const b = await fetch('data:text/plain;base64,aGk=');
+                const c = await fetch('data:application/json,%7B%22x%22%3A1%7D');
+                let xhr;
+                try { new XMLHttpRequest().send(); xhr = 'none'; } catch (e) { xhr = e.name; }
+                __out = [a.status, a.type, a.headers.get('content-type'), await a.text(),
+                         await b.text(), b.headers.get('content-type'), (await c.json()).x, xhr,
+                         typeof globalThis._decodeDataUrl];
+            })();
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__out").unwrap(),
+            serde_json::json!([200, "basic", "text/plain;charset=US-ASCII", "", "hi", "text/plain", 1, "InvalidStateError", "undefined"])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_scopes_keep_counters_and_handlers_independent() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.execute_script(
