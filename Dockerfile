@@ -15,6 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
+# render gives real CSS layout (box sizes); challenge scripts measure their widgets.
+ARG CARGO_FEATURES=stealth,render
+
 # Cache dependency compilation by copying manifests first
 COPY Cargo.toml Cargo.lock ./
 COPY vendor/ vendor/
@@ -42,7 +45,7 @@ RUN for crate in obscura-dom obscura-ssrf obscura-net obscura-browser obscura-cd
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
-    cargo build --release --bin obscura --bin obscura-worker --features stealth 2>/dev/null || true
+    cargo build --release --bin obscura --bin obscura-worker --features ${CARGO_FEATURES} 2>/dev/null || true
 
 ARG OBSCURA_VERSION
 
@@ -52,7 +55,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/build/target,sharing=locked \
     echo "Building Obscura version ${OBSCURA_VERSION:-from Cargo.toml}" && \
-    touch crates/*/src/*.rs && cargo build --release --bin obscura --bin obscura-worker --features stealth && \
+    touch crates/*/src/*.rs && cargo build --release --bin obscura --bin obscura-worker --features ${CARGO_FEATURES} && \
     cp /build/target/release/obscura /build/target/release/obscura-worker /tmp/
 
 # ---
