@@ -9,8 +9,9 @@ Drop-in replacement on port **8191** — same `POST /v1` contract as FlareSolver
 | | FlareSolverr | ObscuraSolverr |
 |---|--------------|----------------|
 | Browser | Chrome/Firefox + Puppeteer | Obscura V8 + `--stealth` |
-| Idle RAM | ~800 MiB – 1.5 GiB | **~15 MiB** |
-| Solve CPU | ~100% for 30–60s | ~100% for ~50s (one core) |
+| Idle RAM | ~460 MiB | **~60 MiB** |
+| Peak RAM (CF challenge) | ~1.2 GiB | ~600 MiB |
+| CF managed challenge | Solved in ~12s | **Not solved yet** (see below) |
 | API | `POST /v1` on `:8191` | Same |
 | License | MIT | Apache 2.0 (Obscura upstream) |
 
@@ -77,7 +78,9 @@ curl -s -X POST http://localhost:8191/v1 \
   | jq '{status, message, cf: ([.solution.cookies[]? | select(.name=="cf_clearance") | .value] | first)}'
 ```
 
-Success on protected sites means `"status": "ok"` and a non-empty `cf_clearance` cookie. Solves typically take **~50s** (fail-fast first pass + Turnstile retry).
+Success on protected sites means `"status": "ok"` and a non-empty `cf_clearance` cookie.
+
+> **Status (2026-12):** Cloudflare managed challenges (Turnstile interstitials, e.g. 1337x.to) are **not solved yet**: the challenge runs but Obscura still misses browser behaviour it checks. Pages without an interstitial work. Measured against FlareSolverr on Apple container, 4 CPU.
 
 If `jq` prints nothing, check raw JSON — errors have no `solution`:
 
@@ -167,7 +170,6 @@ Solver defaults (also set in `compose.solverr.yaml`). Per-request `maxTimeout` o
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `OBSCURA_SOLVERR_INITIAL_SCRIPT_MS` | `45000` | Short first-pass script budget (fail-fast before CF retry) |
 | `OBSCURA_SCRIPT_DEADLINE_MS` | `120000` | Full script budget on retry / when unset at startup |
 | `OBSCURA_NAV_TIMEOUT_MS` | `130000` | End-to-end navigation ceiling |
 | `OBSCURA_FETCH_TIMEOUT_MS` | `120000` | JS fetch/XHR timeout |

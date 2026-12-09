@@ -2146,12 +2146,6 @@ impl Page {
         }
     }
 
-    /// Re-run parser-discovered scripts (e.g. after a Cloudflare challenge page loads).
-    pub async fn execute_page_scripts(&mut self) {
-        self.cancel_v8_termination();
-        self.execute_scripts().await;
-    }
-
     async fn fetch_stylesheets(&mut self) -> Vec<(AuthorStylesheetTarget, String, bool, String)> {
         let (all_links, inline_imports) = match &self.js {
             Some(js) => js
