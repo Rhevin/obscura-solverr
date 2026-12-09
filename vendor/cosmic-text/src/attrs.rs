@@ -133,7 +133,7 @@ impl FamilyOwned {
         }
     }
 
-    pub fn as_family(&self) -> Family {
+    pub fn as_family(&self) -> Family<'_> {
         match self {
             FamilyOwned::Name(name) => Family::Name(name),
             FamilyOwned::Serif => Family::Serif,
@@ -626,7 +626,7 @@ impl AttrsOwned {
         }
     }
 
-    pub fn as_attrs(&self) -> Attrs {
+    pub fn as_attrs(&self) -> Attrs<'_> {
         Attrs {
             color_opt: self.color_opt,
             family: self.family_owned.as_family(),
@@ -653,7 +653,7 @@ impl AttrsOwned {
 //TODO: have this clean up the spans when changes are made
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AttrsList {
-    defaults: AttrsOwned,
+    pub(crate) defaults: AttrsOwned,
     pub(crate) spans: RangeMap<usize, AttrsOwned>,
 }
 
@@ -667,7 +667,7 @@ impl AttrsList {
     }
 
     /// Get the default [Attrs]
-    pub fn defaults(&self) -> Attrs {
+    pub fn defaults(&self) -> Attrs<'_> {
         self.defaults.as_attrs()
     }
 
@@ -699,11 +699,22 @@ impl AttrsList {
     /// Get the attribute span for an index
     ///
     /// This returns a span that contains the index
-    pub fn get_span(&self, index: usize) -> Attrs {
+    pub fn get_span(&self, index: usize) -> Attrs<'_> {
+        self.span_at(index).as_attrs()
+    }
+
+    pub(crate) fn span_at(&self, index: usize) -> &AttrsOwned {
+        self.spans.get(&index).unwrap_or(&self.defaults)
+    }
+
+    pub(crate) fn uniform_attrs(&self, range: &Range<usize>) -> Option<&AttrsOwned> {
+        if self.spans.is_empty() {
+            return Some(&self.defaults);
+        }
         self.spans
-            .get(&index)
-            .map(|v| v.as_attrs())
-            .unwrap_or(self.defaults.as_attrs())
+            .get_key_value(&range.start)
+            .filter(|(span, _)| range.end <= span.end)
+            .map(|(_, attrs)| attrs)
     }
 
     /// Split attributes list at an offset

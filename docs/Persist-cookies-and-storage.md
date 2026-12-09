@@ -35,6 +35,11 @@ Inside `./obscura-data`:
   hash of the origin, avoiding collisions caused by filename sanitization.
   This implementation retains entries in insertion order.
 
+The cookie jar retains at most 180 cookies per exact domain and 3,300 overall.
+Cookie names and values together may use up to 4,096 bytes; Domain and Path
+attributes may use up to 1,024 bytes each. When full, the jar evicts the oldest
+stored cookie. These limits also apply when loading a saved profile.
+
 Inspect one with `jq`:
 
 ```bash
@@ -46,6 +51,22 @@ The format is stable. Inspect with `jq`:
 ```bash
 jq '.[] | select(.domain == "example.com")' ./obscura-data/cookies.json
 ```
+
+## Keep the profile private
+
+`cookies.json` holds live session tokens in plaintext. For a logged-in site the
+cookie value is the login, so anyone who can read the file can act as you.
+Treat the profile directory like a credential store: keep it out of version
+control, backups you share and container images.
+
+On unix, a directory Obscura creates to save into is owner-only (0700) and
+`cookies.json` is written with mode 0600. A directory that already exists keeps
+its mode. On Windows a new directory inherits the permissions of its parent, so
+keep the profile somewhere only your user can read, such as your home folder.
+
+If the cookies cannot be saved (for example the directory cannot be created),
+Obscura logs an error saying they will not be persisted. `--quiet` turns the log
+off, so check that `cookies.json` appears when persistence matters.
 
 ## When state is written
 

@@ -1,4 +1,6 @@
 mod batch;
+#[cfg(feature = "webdriver")]
+mod webdriver;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,7 +34,7 @@ struct Args {
 
     /// Enable stealth mode (consistent browser fingerprint, and with the
     /// `stealth` build feature, TLS impersonation plus tracker blocking).
-    /// Global: applies to fetch, serve, scrape, and mcp.
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp.
     #[arg(long, global = true)]
     stealth: bool,
 
@@ -42,7 +44,7 @@ struct Args {
     obey_robots: bool,
 
     /// Override the User-Agent sent with every request.
-    /// Global: applies to fetch, serve, scrape, and mcp. A subcommand-level
+    /// Global: applies to fetch, serve, webdriver, scrape, and mcp. A subcommand-level
     /// --user-agent still wins where one exists.
     #[arg(long, global = true)]
     user_agent: Option<String>,
@@ -67,6 +69,12 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(feature = "webdriver")]
+    /// Start a loopback W3C WebDriver Classic endpoint (one session).
+    Webdriver {
+        #[arg(short, long, default_value_t = 4444)]
+        port: u16,
+    },
     Serve {
         #[arg(short, long, default_value_t = 9222)]
         port: u16,
@@ -221,6 +229,10 @@ enum Command {
     },
 
     Mcp {
+        /// Advertise a compact set of MCP tools for basic agent tasks.
+        #[arg(long)]
+        slim: bool,
+
         /// Recursively load additional font files before the first render.
         #[arg(long = "font-dir", value_name = "DIR")]
         font_dirs: Vec<std::path::PathBuf>,
@@ -348,11 +360,38 @@ fn merge_proxy(global_proxy: Option<String>, command_proxy: Option<String>) -> O
     command_proxy.or(global_proxy)
 }
 
+// Proxy URLs often carry USER:PASS; keep them out of logs. Uses the last '@' so
+// an unencoded '@' or '/' in the password still cannot leak.
+fn redact_proxy_url(proxy: &str) -> String {
+    let (scheme, rest) = match proxy.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, proxy),
+    };
+    let tail = match rest.rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{tail}"),
+        None => tail.to_string(),
+    }
+}
+
 fn merge_user_agent(
     global_user_agent: Option<String>,
     command_user_agent: Option<String>,
 ) -> Option<String> {
     command_user_agent.or(global_user_agent)
+}
+
+/// Same precedence as `merge_user_agent`: a subcommand-level `--storage-dir`
+/// wins, otherwise the top-level one applies. `--help` documents the flag as
+/// global, but `fetch` and `serve` used to read only their own copy.
+fn merge_storage_dir(
+    global_storage_dir: Option<std::path::PathBuf>,
+    command_storage_dir: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    command_storage_dir.or(global_storage_dir)
 }
 
 /// Normalize a raw `--v8-flags` value into the string we'll hand to V8.
@@ -379,12 +418,20 @@ fn normalize_v8_flags(raw: Option<&str>) -> Option<String> {
 /// `--optimize-for-size` trades memory-heavy codegen choices for a smaller
 /// footprint. Together they cut RSS ~18% on heavy pages (ycombinator.com
 /// 173 MB -> 140 MB) at no measurable speed cost (V8 still JITs hot paths).
+///
+/// `--baseline-batch-compilation-threshold=131072` raises the amount of queued
+/// code that starts a background Sparkplug batch from 4 KB to 128 KB. Every
+/// navigation gets a fresh isolate, and the default threshold had each one
+/// baseline-compile a few dozen functions on a worker thread for a page that
+/// was gone before the code was used: about 13% of the browser's CPU on a
+/// crawl of small pages. A script-heavy page still passes the threshold and
+/// is compiled as before.
 #[cfg(target_pointer_width = "64")]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 #[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_V8_FLAGS: &str =
-    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size";
+    "--max-old-space-size=1024 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
 
 fn effective_v8_flags(user: Option<&str>) -> String {
     match normalize_v8_flags(user) {
@@ -475,6 +522,17 @@ async fn run_cli() -> anyhow::Result<()> {
     let obey_robots = args.obey_robots;
 
     match args.command {
+        #[cfg(feature = "webdriver")]
+        Some(Command::Webdriver { port }) => {
+            webdriver::run(
+                port,
+                global_proxy,
+                stealth,
+                global_user_agent,
+                global_storage_dir,
+                args.allow_private_network,
+            ).await?;
+        }
         Some(Command::Serve {
             port,
             host,
@@ -493,6 +551,7 @@ async fn run_cli() -> anyhow::Result<()> {
             quiet: _,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
             let policy = pool::RecyclePolicy {
                 max_connections: worker_max_connections,
                 max_rss_mb: worker_max_rss,
@@ -523,7 +582,7 @@ async fn run_cli() -> anyhow::Result<()> {
                 tracing::info!("Storage dir: {}", dir.display());
             }
             if let Some(ref proxy) = proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
             if let Some(ref ua) = user_agent {
                 tracing::info!("User-Agent: {}", ua);
@@ -588,6 +647,7 @@ async fn run_cli() -> anyhow::Result<()> {
             screenshot,
         }) => {
             let user_agent = merge_user_agent(global_user_agent.clone(), user_agent);
+            let storage_dir = merge_storage_dir(global_storage_dir.clone(), storage_dir);
             if let Some(file) = file {
                 if url.is_some() {
                     anyhow::bail!("Pass URLs via a positional argument or --file, not both.");
@@ -667,6 +727,7 @@ async fn run_cli() -> anyhow::Result<()> {
             .await?;
         }
         Some(Command::Mcp {
+            slim,
             font_dirs,
             http,
             host,
@@ -686,9 +747,9 @@ async fn run_cli() -> anyhow::Result<()> {
                 }
             }
             if http {
-                obscura_mcp::http::run(host, port, mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::http::run_with_slim(host, port, mcp_proxy, user_agent, stealth, slim).await?;
             } else {
-                obscura_mcp::run(mcp_proxy, user_agent, stealth).await?;
+                obscura_mcp::run_with_slim(mcp_proxy, user_agent, stealth, slim).await?;
             }
         }
         Some(Command::Solverr {
@@ -712,7 +773,7 @@ async fn run_cli() -> anyhow::Result<()> {
         None => {
             print_banner(args.port);
             if let Some(ref proxy) = args.proxy {
-                tracing::info!("Using proxy: {}", proxy);
+                tracing::info!("Using proxy: {}", redact_proxy_url(proxy));
             }
             obscura_cdp::start_with_options(args.port, args.proxy, stealth).await?;
         }
@@ -1370,6 +1431,7 @@ async fn run_fetch(
     // pages stay fast.
     settle_page(&mut page, wait_secs, wait_is_fixed).await;
 
+    #[cfg(feature = "render")]
     let mut deferred_eval_output = None;
     let initial_controlled_scroll = if eval_at_capture_boundary {
         controlled_scroll_request.as_ref().map(|(x, requested_y)| {
@@ -1414,6 +1476,7 @@ async fn run_fetch(
                 context.save_storage();
                 return Ok(());
             }
+            #[cfg(feature = "render")]
             if screenshot.is_some() {
                 deferred_eval_output = Some(result);
             }
@@ -1563,8 +1626,7 @@ async fn run_fetch(
                         }
                     }
                 }
-                println!(
-                    "{}",
+                print_stdout_line(
                     serde_json::json!({
                         "evaluation": result,
                         "controlledScroll": controlled_scroll_report,
@@ -1576,7 +1638,7 @@ async fn run_fetch(
                         },
                         "captureState": capture_state.unwrap_or(serde_json::Value::Null),
                     })
-                );
+                )?;
             }
             if !quiet {
                 eprintln!(
@@ -1825,6 +1887,19 @@ async fn run_batch_fetch(
     Ok(())
 }
 
+fn stdout_write_result(result: std::io::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("Failed to write to stdout: {}", error)),
+    }
+}
+
+fn print_stdout_line(content: impl std::fmt::Display) -> anyhow::Result<()> {
+    use std::io::Write;
+    stdout_write_result(writeln!(std::io::stdout().lock(), "{}", content))
+}
+
 async fn write_or_print(
     content: String,
     output: Option<&std::path::PathBuf>,
@@ -1834,7 +1909,7 @@ async fn write_or_print(
             .await
             .map_err(|e| anyhow::anyhow!("Failed to write {}: {}", path.display(), e))?;
     } else {
-        println!("{}", content);
+        print_stdout_line(content)?;
     }
     Ok(())
 }
@@ -1851,14 +1926,8 @@ async fn write_or_print_bytes(
         // Write raw bytes to stdout — never println! (would append a newline
         // and break binary payloads like JPEG/PNG).
         let mut stdout = tokio::io::stdout();
-        stdout
-            .write_all(bytes)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to write to stdout: {}", e))?;
-        stdout
-            .flush()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to flush stdout: {}", e))?;
+        stdout_write_result(stdout.write_all(bytes).await)?;
+        stdout_write_result(stdout.flush().await)?;
     }
     Ok(())
 }
@@ -2473,9 +2542,9 @@ mod tests {
     use super::{
         configure_fetch_navigation_timeout, effective_v8_flags, extract_assets,
         extract_readable_text, fetch_original_bytes, is_quiet_command, link_kind_from_rel,
-        merge_proxy, merge_user_agent, normalize_v8_flags, read_urls_from_file, resolve_asset_url,
-        select_log_filter, write_or_print, write_or_print_bytes, Args, Command, DumpFormat,
-        DEFAULT_V8_FLAGS,
+        merge_proxy, merge_storage_dir, merge_user_agent, normalize_v8_flags, read_urls_from_file,
+        redact_proxy_url, resolve_asset_url, select_log_filter, write_or_print,
+        write_or_print_bytes, Args, Command, DumpFormat, DEFAULT_V8_FLAGS,
     };
     use clap::Parser;
     use obscura_dom::parse_html;
@@ -2592,6 +2661,71 @@ mod tests {
                 assert_eq!(
                     merge_user_agent(global, user_agent),
                     Some("Sub/2.0".to_string())
+                );
+            }
+            _ => panic!("expected Fetch command"),
+        }
+    }
+
+    // The top-level --storage-dir is documented as global; fetch and serve
+    // must honor it, with a subcommand-level value still winning.
+    #[test]
+    fn storage_dir_before_subcommand_reaches_fetch() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "--storage-dir",
+            "/tmp/global-profile",
+            "fetch",
+            "https://example.com",
+        ])
+        .expect("clap should accept a top-level --storage-dir before fetch");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Fetch { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/global-profile"))
+                );
+            }
+            _ => panic!("expected Fetch command"),
+        }
+    }
+
+    #[test]
+    fn storage_dir_before_subcommand_reaches_serve() {
+        let args =
+            Args::try_parse_from(["obscura", "--storage-dir", "/tmp/global-profile", "serve"])
+                .expect("clap should accept a top-level --storage-dir before serve");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Serve { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/global-profile"))
+                );
+            }
+            _ => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn subcommand_storage_dir_wins_over_global() {
+        let args = Args::try_parse_from([
+            "obscura",
+            "--storage-dir",
+            "/tmp/global-profile",
+            "fetch",
+            "--storage-dir",
+            "/tmp/fetch-profile",
+            "https://example.com",
+        ])
+        .expect("clap should accept both a global and a subcommand --storage-dir");
+        let global = args.storage_dir.clone();
+        match args.command {
+            Some(Command::Fetch { storage_dir, .. }) => {
+                assert_eq!(
+                    merge_storage_dir(global, storage_dir),
+                    Some(std::path::PathBuf::from("/tmp/fetch-profile"))
                 );
             }
             _ => panic!("expected Fetch command"),
@@ -2833,6 +2967,12 @@ mod tests {
             ),
             _ => panic!("expected Mcp command"),
         }
+    }
+
+    #[test]
+    fn parsed_mcp_accepts_slim_tool_list() {
+        let args = Args::try_parse_from(["obscura", "mcp", "--slim"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Mcp { slim: true, .. })));
     }
 
     #[test]
@@ -3131,6 +3271,23 @@ mod tests {
         let proxy = merge_proxy(Some("http://global.example:8080".to_string()), None);
 
         assert_eq!(proxy.as_deref(), Some("http://global.example:8080"));
+    }
+
+    #[test]
+    fn redact_proxy_url_strips_credentials() {
+        assert_eq!(
+            redact_proxy_url("http://user:secret@gate.example:8080"),
+            "http://gate.example:8080"
+        );
+        assert_eq!(
+            redact_proxy_url("socks5://user:p@ss/w@gate.example:1080"),
+            "socks5://gate.example:1080"
+        );
+        assert_eq!(redact_proxy_url("user:secret@gate.example:8080"), "gate.example:8080");
+        assert_eq!(
+            redact_proxy_url("http://gate.example:8080"),
+            "http://gate.example:8080"
+        );
     }
 
     #[test]

@@ -11,6 +11,10 @@ mod write_stream;
 
 #[cfg(test)]
 mod indexed_db_tests;
+#[cfg(all(test, feature = "render"))]
+mod namespaced_attribute_tests;
+#[cfg(all(test, feature = "render"))]
+mod inner_text_tests;
 #[cfg(test)]
 mod webcrypto_tests;
 

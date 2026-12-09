@@ -3,11 +3,11 @@ use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use obscura_dom::{parse_html, DomTree};
 use obscura_js::frame::FrameRealm;
-use obscura_js::ops::{OriginStorage, max_live_frames, NavigationTiming};
-use obscura_js::runtime::ObscuraJsRuntime;
+use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
+use obscura_js::runtime::{HistoryUpdate, ObscuraJsRuntime};
 use obscura_net::{
-    CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest,
-    ResourceType, Response, ResponseCallback,
+    CallbackRegistry, DocumentInterruption, DocumentProgress, DocumentRequest, InterruptedDocument,
+    ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest, ResourceType, Response, ResponseCallback,
 };
 use url::Url;
 
@@ -191,16 +191,15 @@ pub struct NetworkEvent {
 
 #[derive(Debug, Clone)]
 pub struct StoredResponseBody {
-    /// Raw response bytes. The CDP wire form (lossy text or base64, per
-    /// `base64_encoded`) is produced on read by `cdp_body`, so the common
-    /// case — a body that no CDP client ever asks for — pays no decode at
-    /// store time and holds one copy instead of two.
+    /// Raw response bytes. MIME/charset-decoded CDP presentation is available
+    /// through `Page::get_response_body_for_cdp` without changing these bytes.
     pub body: Vec<u8>,
     pub base64_encoded: bool,
 }
 
 impl StoredResponseBody {
-    /// The body as CDP `Network.getResponseBody` reports it.
+    /// The raw body's UTF-8/base64 view. Use `Page::get_response_body_for_cdp`
+    /// for the response's MIME type and charset decoding.
     pub fn cdp_body(&self) -> String {
         if self.base64_encoded {
             BASE64.encode(&self.body)
@@ -309,6 +308,8 @@ pub struct Page {
     /// latency does not incorrectly advance newly-created animations.
     document_timeline_origin: std::time::Instant,
     navigation_timing: NavigationTiming,
+    pending_load_deadline: Option<tokio::time::Instant>,
+    navigation_blocked: bool,
     /// Optional page-scoped ceiling for an end-to-end navigation. Automation
     /// frontends set this from their request timeout so a caller asking for a
     /// 50-second navigation is not silently cut off by the process default.
@@ -329,7 +330,7 @@ pub struct Page {
     /// to the entry instead of appending a new one.
     pending_history_traversal: std::sync::Mutex<Option<usize>>,
     pub network_events: Vec<NetworkEvent>,
-    response_bodies: std::collections::HashMap<String, StoredResponseBody>,
+    response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
     pub intercept_enabled: bool,
@@ -612,6 +613,7 @@ fn rebase_css_urls(css: &str, base: &url::Url) -> String {
 /// Extract network-backed `url(...)` assets while respecting CSS comments and
 /// strings. Linked sheets have already been rebased before materialization;
 /// inline declarations are resolved against the document base here.
+#[cfg(any(feature = "render", test))]
 fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
     let mut urls = Vec::new();
     let mut index = 0usize;
@@ -704,6 +706,7 @@ fn css_resource_urls(css: &str, base: &url::Url) -> Vec<String> {
 ///
 /// Shared by the generic scan and the `@font-face` path so the two cannot
 /// disagree about quoting, fragments, `data:` or an unresolved `var()`.
+#[cfg(any(feature = "render", test))]
 fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
     let raw = raw.trim();
     let value = if raw.len() >= 2
@@ -742,6 +745,7 @@ fn push_css_url(raw: &str, base: &url::Url, urls: &mut Vec<String>) {
 ///
 /// A malformed block is left to the normal scanner, so this cannot swallow the
 /// rules that follow it.
+#[cfg(any(feature = "render", test))]
 fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)> {
     if !css.get(..10)?.eq_ignore_ascii_case("@font-face") {
         return None;
@@ -766,6 +770,7 @@ fn css_font_face_rule(css: &str, base: &url::Url) -> Option<(usize, Vec<String>)
 
 /// Byte offset of the brace closing the block that `css` opens, or `None` when
 /// the block is unterminated. Braces inside strings do not count.
+#[cfg(any(feature = "render", test))]
 fn css_block_end(css: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
@@ -803,6 +808,7 @@ fn css_block_end(css: &str) -> Option<usize> {
 /// Value of the last declaration named `name` in a declaration block. Last
 /// rather than first, because that is what the cascade resolves to and what
 /// `obscura-render` reads.
+#[cfg(any(feature = "render", test))]
 fn css_last_declaration<'a>(block: &'a str, name: &str) -> Option<&'a str> {
     let mut found = None;
     let mut start = 0usize;
@@ -848,6 +854,7 @@ fn css_last_declaration<'a>(block: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// The `url(...)` values of one declaration, unquoted, in source order.
+#[cfg(any(feature = "render", test))]
 fn css_url_values(value: &str) -> Vec<&str> {
     let lower = value.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -877,6 +884,7 @@ fn css_url_values(value: &str) -> Vec<&str> {
 
 /// Whether the renderer can decode a font source, by the same extension rule
 /// `obscura-render` applies before it will even consider one.
+#[cfg(any(feature = "render", test))]
 fn font_source_is_decodable(src: &str) -> bool {
     let path = src
         .split(['?', '#'])
@@ -890,6 +898,7 @@ fn font_source_is_decodable(src: &str) -> bool {
 /// terminating semicolon. Semicolons inside quoted URLs, comments, or `url()`
 /// parentheses do not end the rule. A malformed import is left to the normal
 /// scanner so this helper cannot swallow following declarations.
+#[cfg(any(feature = "render", test))]
 fn css_import_rule_len(css: &str) -> Option<usize> {
     let prefix = css.get(..7)?;
     if !prefix.eq_ignore_ascii_case("@import") {
@@ -941,6 +950,7 @@ fn css_import_rule_len(css: &str) -> Option<usize> {
     None
 }
 
+#[cfg(any(feature = "render", test))]
 fn render_resource_is_font(url: &url::Url) -> bool {
     let path = url.path().to_ascii_lowercase();
     [".woff", ".woff2", ".ttf", ".otf", ".eot"]
@@ -1145,6 +1155,8 @@ impl Page {
             content_type: String::new(),
             document_timeline_origin: std::time::Instant::now(),
             navigation_timing: NavigationTiming::default(),
+            pending_load_deadline: None,
+            navigation_blocked: false,
             navigation_timeout: None,
             navigation_chain_limit: None,
             history: Vec::new(),
@@ -1419,9 +1431,10 @@ impl Page {
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
                 let script = format!(
-                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {});",
+                    "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {}, {});",
                     message.source_frame_id,
                     message.source_context_id.map_or(-1i64, i64::from),
+                    message.port_transfer_id,
                 );
                 if let Err(error) = js.execute_script("<frame-message>", &script) {
                     tracing::debug!("message to the page failed: {error}");
@@ -1631,6 +1644,10 @@ impl Page {
     /// frame runs scripts that can post, and a message usually causes a reply,
     /// so neither queue is finished until both are quiet.
     async fn advance_frames(&mut self) -> bool {
+        if self.js.as_ref().map_or_else(
+            || self.dom.as_ref().is_some_and(DomTree::is_document_incomplete),
+            ObscuraJsRuntime::document_is_incomplete,
+        ) { return false; }
         let mut queued_new = self.queue_pending_frames();
         self.release_detached_frames();
         if self.pending_frame_work.is_empty() && self.queue_pending_frames() {
@@ -1652,11 +1669,14 @@ impl Page {
         if self.frames.is_empty() { return false; }
         let pending = match &self.js { Some(js) => js.take_pending_frame_navigations(), None => return false };
         let changed = !pending.is_empty();
-        for (id, url, method, body) in pending {
+        for (id, navigation) in pending {
+            if navigation.content_type.is_some() { continue; }
+            let Ok(body) = String::from_utf8(navigation.body) else { continue; };
             let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue; };
             let owner = frame.parent_frame_id();
             let script = format!("(function(){{const frame=globalThis.__obscura_frameElements[{id}];                if(frame && frame._frameId==={id} && frame.isConnected) frame._loadIframeSrc({},{{method:{},body:{}}});}})()",
-                serde_json::to_string(&url).unwrap(), serde_json::to_string(&method).unwrap(), serde_json::to_string(&body).unwrap());
+                serde_json::to_string(&navigation.url).unwrap(), serde_json::to_string(&navigation.method).unwrap(),
+                serde_json::to_string(&body).unwrap());
             self.execute_frame_owner_script(owner, &script);
         }
         changed
@@ -1808,14 +1828,20 @@ impl Page {
             .unwrap_or([255, 255, 255, 255])
     }
 
-    async fn intercept_navigation(&self, url: &Url, method: &str, body: &str, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
+    async fn intercept_navigation(&self, url: &Url, method: &str, body: &[u8], content_type: Option<&str>, initiator: Option<&Url>) -> Result<Option<Response>, PageError> {
         use obscura_js::ops::{InterceptedRequest, InterceptResolution};
         if !self.intercept_enabled || !matches!(url.scheme(), "http" | "https")
             || (!self.intercept_block_patterns.is_empty() && !self.intercept_block_patterns.iter().any(|pattern| url_matches_cdp_pattern(pattern, url.as_str()))) {
             return Ok(None);
         }
         let Some(tx) = &self.intercept_tx else { return Ok(None); };
-        let request_headers = self.http_client.extra_headers.read().await.clone();
+        let mut request_headers = self.http_client.extra_headers.read().await.clone();
+        #[cfg(feature = "stealth")]
+        if let Some(client) = &self.stealth_client { request_headers = client.extra_headers.read().await.clone(); }
+        if let Some(content_type) = content_type {
+            request_headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+            request_headers.insert("Content-Type".into(), content_type.into());
+        }
         let (resolver, resolution) = tokio::sync::oneshot::channel();
         let request = InterceptedRequest {request_id: format!("{}.{}", self.id, self.network_event_counter + 1),
             page_id: self.id.clone(), url: url.to_string(), method: method.into(), headers: request_headers.clone(),
@@ -1823,6 +1849,8 @@ impl Page {
         if tx.send(request).is_err() { return Ok(None); }
         let response = match resolution.await {
             Ok(InterceptResolution::Fulfill {status, headers: supplied, body, body_base64}) => {
+                DocumentProgress::mark_intercepted(None);
+                let document_request = DocumentRequest::claim(ResourceType::Document);
                 let bytes = if body_base64.is_empty() { body.into_bytes() } else {
                     BASE64.decode(body_base64).map_err(|error| PageError::NetworkError(error.to_string()))?
                 };
@@ -1842,19 +1870,24 @@ impl Page {
                     for cookie in cookies.lines() { self.context.cookie_jar.set_cookie(cookie, url); }
                 }
                 let response = Response {url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new()};
+                let referrer = initiator.map(|source| navigation_referrer(source, url)).unwrap_or_default();
+                let mut captured = document_request.response(response, method, &referrer);
+                captured.complete();
                 let request = obscura_net::RequestInfo {url: url.clone(), method: method.into(), headers: request_headers,
                     resource_type: ResourceType::Document};
                 self.callbacks.fire_request(&request).await;
-                self.callbacks.fire_response(&request, &response).await;
-                response
+                self.callbacks.fire_response(&request, captured.get()).await;
+                captured.finish()
             }
             Ok(InterceptResolution::Continue {url: rewrite, method: changed_method, headers, body: changed_body}) => {
                 let target = match rewrite { Some(value) => Url::parse(&value).map_err(|error| PageError::InvalidUrl(error.to_string()))?, None => url.clone() };
                 if target.scheme() != url.scheme() {
                     return Err(PageError::NetworkError("Interception cannot change a navigation's URL scheme".into()));
                 }
+                DocumentProgress::mark_intercepted((target != *url).then_some(url));
                 let method = changed_method.as_deref().unwrap_or(method);
-                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.as_bytes().to_vec()));
+                let body = changed_body.or_else(|| (method == "POST" || !body.is_empty()).then(|| body.to_vec()));
+                let headers = headers.or_else(|| content_type.map(|_| request_headers.clone()));
                 self.fetch_navigation_from_document(&target, method, body, headers, initiator).await
                     .map_err(|error| PageError::NetworkError(error.to_string()))?
             }
@@ -1869,6 +1902,76 @@ impl Page {
             Err(_) => return Err(PageError::NetworkError("net::ERR_ABORTED".into())),
         };
         Ok(Some(response))
+    }
+
+    async fn fetch_intercepted_script(
+        &self, url: &Url, initiator: &Url, request_id: &str,
+    ) -> Result<(String, Response), ObscuraNetError> {
+        use obscura_js::ops::{InterceptedRequest, InterceptResolution};
+        let headers = self.http_client.extra_headers.read().await.clone();
+        let (resolver, resolution) = tokio::sync::oneshot::channel();
+        let tx = self.intercept_tx.as_ref().ok_or_else(|| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
+        tx.send(InterceptedRequest { request_id: request_id.into(), page_id: self.id.clone(),
+            url: url.to_string(), method: "GET".into(), headers: headers.clone(),
+            resource_type: "Script".into(), resolver })
+            .map_err(|_| ObscuraNetError::Network("net::ERR_ABORTED".into()))?;
+        let request = ResourceRequest::subresource(ResourceType::Script, initiator);
+        match resolution.await {
+            Ok(InterceptResolution::Fulfill { status, headers: supplied, body, body_base64 }) => {
+                let bytes = if body_base64.is_empty() { body.into_bytes() } else {
+                    BASE64.decode(body_base64).map_err(|error| ObscuraNetError::Network(error.to_string()))?
+                };
+                if bytes.len() > request.max_response_bytes {
+                    return Err(ObscuraNetError::Network("Fulfilled script exceeds the response body limit".into()));
+                }
+                let mut response_headers = std::collections::HashMap::new();
+                for (name, value) in supplied {
+                    let name = name.to_ascii_lowercase();
+                    if name == "set-cookie" {
+                        response_headers.entry(name).and_modify(|cookies: &mut String| {
+                            cookies.push('\n'); cookies.push_str(&value);
+                        }).or_insert(value);
+                    } else { response_headers.insert(name, value); }
+                }
+                if let Some(cookies) = response_headers.get("set-cookie") {
+                    for cookie in cookies.lines() { self.context.cookie_jar.set_cookie(cookie, url); }
+                }
+                let response = Response { url: url.clone(), status, headers: response_headers,
+                    body: bytes, redirected_from: Vec::new() };
+                let info = obscura_net::RequestInfo { url: url.clone(), method: "GET".into(),
+                    headers, resource_type: ResourceType::Script };
+                self.callbacks.fire_request(&info).await;
+                self.callbacks.fire_response(&info, &response).await;
+                Ok(("GET".into(), response))
+            }
+            Ok(InterceptResolution::Continue { url: rewrite, method, headers, body }) => {
+                let target = rewrite.as_deref().map(Url::parse).transpose()
+                    .map_err(|error| ObscuraNetError::Network(error.to_string()))?
+                    .unwrap_or_else(|| url.clone());
+                if !subresource_allowed(self.url.as_ref(), target.as_str()) {
+                    return Err(ObscuraNetError::Network("Blocked script URL scheme".into()));
+                }
+                let method = method.unwrap_or_else(|| "GET".into());
+                #[cfg(feature = "stealth")]
+                if let Some(client) = &self.stealth_client {
+                    let response = client.fetch_resource_request_with_callbacks(&target, request,
+                        &method, body, headers, Some(&self.callbacks)).await?;
+                    return Ok((method, response));
+                }
+                let response = self.http_client.fetch_resource_request_with_callbacks(&target,
+                    request, &method, body, headers, Some(&self.callbacks)).await?;
+                Ok((method, response))
+            }
+            Ok(InterceptResolution::Fail { reason }) => {
+                let mut error = String::from("net::ERR_");
+                for (index, ch) in reason.chars().enumerate() {
+                    if index > 0 && ch.is_ascii_uppercase() { error.push('_'); }
+                    error.push(ch.to_ascii_uppercase());
+                }
+                Err(ObscuraNetError::Network(error))
+            }
+            Err(_) => Err(ObscuraNetError::Network("net::ERR_ABORTED".into())),
+        }
     }
 
     async fn fetch_navigation_from_document(
@@ -1897,6 +2000,7 @@ impl Page {
             .await
     }
     fn init_js(&mut self) {
+        let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
         // init_js is also the new-document path.  Only resume_js explicitly
         // takes these IDs out before entering here and restores them after the
         // same DomTree is installed; a navigation must never inherit IDs from
@@ -1926,6 +2030,7 @@ impl Page {
             &self.url_string(),
             self.context.proxy_url.clone(),
         );
+        rt.set_watchdog_scope(&self.id);
         rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
         rt.set_content_type(&self.content_type);
@@ -2011,7 +2116,7 @@ impl Page {
 
         rt.set_navigation_timing(self.navigation_timing.clone());
         rt.set_frame_preload_scripts(&self.preload_scripts);
-        rt.run_page_init();
+        if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
         let _ = rt.execute_script(
             "<device-metrics>",
@@ -2277,8 +2382,9 @@ impl Page {
             .collect()
     }
 
+    #[cfg(test)]
     async fn execute_scripts(&mut self) {
-        self.execute_scripts_with_module_budget(None).await;
+        self.execute_scripts_with_module_budget(None, None).await;
     }
 
     /// Drive a selected script queue until it empties or the shared parser
@@ -2358,7 +2464,11 @@ impl Page {
         .await
     }
 
-    async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>) {
+    async fn execute_scripts_with_module_budget(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>) {
+        self.execute_scripts_with_module_budget_deferred(module_budget_override, navigation_deadline, false).await;
+    }
+
+    async fn execute_scripts_with_module_budget_deferred(&mut self, module_budget_override: Option<u64>, navigation_deadline: Option<tokio::time::Instant>, defer_load_event: bool) {
         let scripts_started = std::time::Instant::now();
         tracing::info!(
             "execute_scripts called, js runtime exists: {}",
@@ -2381,8 +2491,14 @@ impl Page {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(30_000);
-        let script_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(script_deadline_ms);
+        // When the navigation has an overall deadline, cap the script budget to
+        // the remaining time so `--timeout N` bounds script execution too (#1696).
+        let script_started_at = tokio::time::Instant::now();
+        let script_budget = std::time::Duration::from_millis(script_deadline_ms);
+        let script_budget = navigation_deadline.map_or(script_budget, |nav_deadline|
+            script_budget.min(nav_deadline.saturating_duration_since(script_started_at)));
+        let script_deadline_ms = script_budget.as_millis() as u64;
+        let script_deadline = script_started_at + script_budget;
 
         // Hard backstop over the WHOLE script-execution phase. Inline scripts
         // run back-to-back with no await between them, so neither the soft
@@ -2393,7 +2509,7 @@ impl Page {
         let exec_wd = self
             .js
             .as_mut()
-            .map(|js| js.arm_watchdog(std::time::Duration::from_millis(script_deadline_ms + 1000)));
+            .map(|js| js.arm_watchdog(script_budget + std::time::Duration::from_secs(1)));
 
         #[derive(Debug, Clone, Copy)]
         enum ScriptKind {
@@ -2423,22 +2539,30 @@ impl Page {
                     let mut active_base = url::Url::parse(&document_url).ok();
                     let mut found_base = false;
                     for nid in dom.descendants(dom.document()) {
-                        let Some(node) = dom.get_node(nid) else {
+                        // Read in place: `get_node` clones the node, and only
+                        // `base` and `script` elements matter here.
+                        // `Some(href)` is a base element, `None` a script.
+                        let Some(base_href) = dom.with_node(nid, |node| {
+                            match node.as_element()?.local.as_ref() {
+                                "base" if !found_base => {
+                                    Some(Some(node.get_attribute("href").map(ToString::to_string)))
+                                }
+                                "script" => Some(None),
+                                _ => None,
+                            }
+                        }).flatten() else {
                             continue;
                         };
-                        let Some(name) = node.as_element() else {
-                            continue;
-                        };
-                        if name.local.as_ref() == "base" && !found_base {
-                            if let Some(href) = node.get_attribute("href") {
+                        if let Some(href) = base_href {
+                            if let Some(href) = href {
                                 found_base = true;
                                 if let Some(resolved) =
-                                    active_base.as_ref().and_then(|base| base.join(href).ok())
+                                    active_base.as_ref().and_then(|base| base.join(&href).ok())
                                 {
                                     active_base = Some(resolved);
                                 }
                             }
-                        } else if name.local.as_ref() == "script" {
+                        } else {
                             bases_at_script.insert(
                                 nid.raw(),
                                 active_base
@@ -2451,6 +2575,9 @@ impl Page {
                     let mut scripts = Vec::new();
 
                     for sid in script_ids {
+                        if dom.parser_script_already_started(sid) {
+                            continue;
+                        }
                         if let Some(node) = dom.get_node(sid) {
                             let src = node.get_attribute("src").map(|s| s.to_string());
                             let script_type = node
@@ -2468,6 +2595,16 @@ impl Page {
                                 }
                                 _ => continue,
                             };
+                            // HTML "prepare the script element": a classic
+                            // script with `nomodule` does not run in a browser
+                            // that supports module scripts. Sites ship a modern
+                            // module build beside a nomodule legacy build;
+                            // running both mixes their webpack runtimes.
+                            if matches!(kind, ScriptKind::Classic)
+                                && node.get_attribute("nomodule").is_some()
+                            {
+                                continue;
+                            }
 
                             let inline_code = if src.is_none() {
                                 dom.text_content(sid)
@@ -2563,6 +2700,7 @@ impl Page {
             .url
             .clone()
             .unwrap_or_else(|| Url::parse("about:blank").unwrap());
+        let page = &*self;
         let fetch_futures: Vec<_> = fetch_tasks
             .iter()
             .map(|(idx, url)| {
@@ -2574,6 +2712,20 @@ impl Page {
                 async move {
                     let parsed =
                         Url::parse(&url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                    if page.intercept_enabled && page.intercept_tx.is_some()
+                        && matches!(parsed.scheme(), "http" | "https")
+                        && (page.intercept_block_patterns.is_empty()
+                            || page.intercept_block_patterns.iter()
+                                .any(|pattern| url_matches_cdp_pattern(pattern, &url)))
+                    {
+                        static NEXT_PARSER_REQUEST: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let id = format!("parser-{}", NEXT_PARSER_REQUEST.fetch_add(1,
+                            std::sync::atomic::Ordering::Relaxed));
+                        let result = page.fetch_intercepted_script(&parsed, &initiator, &id).await
+                            .map(|(method, response)| (Some(method), response));
+                        return Some((idx, url, result, Some(id)));
+                    }
                     if parsed.scheme() == "data" {
                         // data: URIs are inline; decode locally, no network fetch.
                         // Instagram and other Meta properties serve their bootstrap
@@ -2596,14 +2748,14 @@ impl Page {
                             body,
                             redirected_from: Vec::new(),
                         };
-                        return Some((idx, url, resp));
+                        return Some((idx, url, Ok((None, resp)), None));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
                     match client
                         .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
                         .await
                     {
-                        Ok(resp) => Some((idx, url, resp)),
+                        Ok(resp) => Some((idx, url, Ok((None, resp)), None)),
                         Err(e) => {
                             tracing::warn!("Failed to fetch script {}: {}", url, e);
                             None
@@ -2635,11 +2787,33 @@ impl Page {
             }
         };
 
-        let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response)> =
+        let mut fetched: std::collections::HashMap<usize, (String, String, obscura_net::Response, bool)> =
             std::collections::HashMap::new();
         for result in fetch_results {
-            if let Some((idx, url, resp)) = result {
+            if let Some((idx, url, result, intercepted_id)) = result {
+                let intercepted = intercepted_id.is_some();
+                if let Some(id) = intercepted_id {
+                    let timestamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+                    let (method, status, response_headers, body_size, error_text) = match &result {
+                        Ok((method, response)) => {
+                            self.store_response_body(id.clone(), &response.body, false);
+                            (method.clone().unwrap_or_else(|| "GET".into()), response.status,
+                                response.headers.clone(), response.body.len(), None)
+                        }
+                        Err(error) => ("GET".into(), 0, Default::default(), 0, Some(error.to_string())),
+                    };
+                    self.network_events.push(NetworkEvent { request_id: id, intercepted: true,
+                        url: url.clone(), method, resource_type: "Script".into(), status,
+                        headers: Default::default(), response_headers: Arc::new(response_headers),
+                        body_size, timestamp, error_text });
+                }
+                let (_, resp) = match result {
+                    Ok(response) => response,
+                    Err(error) => { tracing::warn!("Failed to fetch script {}: {}", url, error); continue; }
+                };
                 if !script_response_is_executable(resp.status) {
+                    if !intercepted {
                     self.record_network_event_with_body(
                         &url,
                         "GET",
@@ -2649,6 +2823,7 @@ impl Page {
                         &resp.body,
                         false,
                     );
+                    }
                     tracing::warn!(
                         "Refusing to execute script {} after HTTP {}",
                         url,
@@ -2659,7 +2834,7 @@ impl Page {
                 // Script bodies: only the HTTP Content-Type charset matters
                 // (no in-band meta-charset for JS).
                 let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
-                fetched.insert(idx, (url, code, resp));
+                fetched.insert(idx, (url, code, resp, intercepted));
             }
         }
 
@@ -2777,12 +2952,12 @@ impl Page {
         let execute_classic =
             |page: &mut Self,
              script: &ScriptInfo,
-             fetched_script: Option<(String, String, obscura_net::Response)>| {
+             fetched_script: Option<(String, String, obscura_net::Response, bool)>| {
                 if script.src.is_some() {
-                    if let Some((url, code, resp)) = fetched_script {
+                    if let Some((url, code, resp, intercepted)) = fetched_script {
                         tracing::info!("Executing script ({} bytes): {}", code.len(), url);
                         let execution_url = resp.url.to_string();
-                        page.record_network_event_with_body(
+                        if !intercepted { page.record_network_event_with_body(
                             &url,
                             "GET",
                             "Script",
@@ -2790,7 +2965,7 @@ impl Page {
                             &resp.headers,
                             &resp.body,
                             false,
-                        );
+                        ); }
                         if let Some(js) = &mut page.js {
                             let _ = js.execute_script(
                                 "<current-script>",
@@ -3098,31 +3273,11 @@ impl Page {
             if completed.is_ok() {
                 js.record_navigation_timing("domContentLoadedEventEnd");
             }
-
-            let load_blockers_finished =
-                Self::drive_load_delaying_scripts(js, script_deadline).await;
-            if !load_blockers_finished {
-                tracing::warn!(
-                    "script deadline reached with load-delaying dynamic scripts still pending"
-                );
-            }
-
-            // readyState becomes complete before the load event. A script
-            // inserted by an onload handler is therefore post-load work and
-            // remains pending until an explicit caller settle/wait.
-            js.record_navigation_timing("domComplete");
-            js.record_navigation_timing("loadEventStart");
-            let completed = js.execute_script(
-                "<load-event>",
-                "globalThis.__documentReadyState__ = 'complete';\n\
-                 try {\n\
-                   const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
-                   try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
-                 } catch(e) {}",
-            );
-            if completed.is_ok() {
-                js.record_navigation_timing("loadEventEnd");
-            }
+        }
+        if defer_load_event {
+            self.pending_load_deadline = Some(script_deadline);
+        } else {
+            self.finish_load_event(script_deadline).await;
         }
         if let Some(token) = exec_wd {
             if let Some(js) = self.js.as_mut() {
@@ -3138,6 +3293,46 @@ impl Page {
             "script execution phase complete",
         );
         self.sync_js_network_events();
+    }
+
+    async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
+        let Some(js) = &mut self.js else { return; };
+        let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
+        if !load_blockers_finished {
+            tracing::warn!("script deadline reached with load-delaying dynamic scripts still pending");
+        }
+        js.record_navigation_timing("domComplete");
+        js.record_navigation_timing("loadEventStart");
+        let completed = js.execute_script(
+            "<load-event>",
+            "globalThis.__documentReadyState__ = 'complete';\n\
+             try {\n\
+               const loadEvent = new Event('load', {bubbles:false,cancelable:false});\n\
+               try { window.dispatchEvent(loadEvent); } catch(e) {}\n\
+             } catch(e) {}",
+        );
+        if completed.is_ok() {
+            js.record_navigation_timing("loadEventEnd");
+        }
+    }
+
+    #[cfg(feature = "render")]
+    async fn finish_deferred_load_if_ready(&mut self) -> bool {
+        let Some(deadline) = self.pending_load_deadline else { return false; };
+        if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
+            && self.js.as_mut().is_some_and(ObscuraJsRuntime::has_pending_load_delaying_scripts)) {
+            return false;
+        }
+        self.pending_load_deadline = None;
+        self.finish_load_event(deadline).await;
+        self.lifecycle = LifecycleState::Loaded;
+        true
+    }
+
+    /// Policy-refusal marker for target startup, before Page interception is enabled.
+    #[doc(hidden)]
+    pub fn navigation_was_blocked(&self) -> bool {
+        self.navigation_blocked
     }
 
     pub async fn navigate(&mut self, url_str: &str) -> Result<(), PageError> {
@@ -3170,27 +3365,80 @@ impl Page {
         // one slow primary GET plus one slow JS-redirect chain step. Override
         // with `OBSCURA_NAV_TIMEOUT_MS=NN`, or set a page-scoped deadline when
         // the automation request already has an explicit timeout.
-        let nav_timeout = self.navigation_timeout();
-        let nav_timeout_ms = duration_millis_u64(nav_timeout);
-
-        let result = match tokio::time::timeout(
-            nav_timeout,
-            self.navigate_with_wait_post_inner(url_str, wait_until, method, body, "", None),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                self.lifecycle = crate::lifecycle::LifecycleState::Failed;
-                Err(PageError::NetworkError(format!(
-                    "navigation exceeded {nav_timeout_ms}ms deadline"
-                )))
-            }
-        };
+        let result = self.within_navigation_deadline(url_str, wait_until, method, body.as_bytes(), None, "", None).await;
         if result.is_ok() {
             self.push_history(self.url_string());
         }
         result
+    }
+
+    async fn within_navigation_deadline(
+        &mut self, url: &str, wait: crate::lifecycle::WaitUntil, method: &str, body: &[u8],
+        content_type: Option<&str>, referrer: &str, initiator: Option<&Url>,
+    ) -> Result<(), PageError> {
+        self.navigation_blocked = false;
+        let timeout = self.navigation_timeout();
+        let progress = DocumentProgress::default();
+        let outcome = tokio::time::timeout(timeout,
+            self.navigate_with_wait_post_inner(url, wait, method, body, content_type, referrer, initiator, &progress)).await;
+        let expired = outcome.is_err();
+        let mut result = outcome.unwrap_or_else(|_| {
+            self.lifecycle = LifecycleState::Failed;
+            Err(PageError::NetworkError(format!("navigation exceeded {}ms deadline", duration_millis_u64(timeout))))
+        });
+        if result.is_err() {
+            if let Some(interrupted) = progress.take().filter(|document|
+                expired || document.cause == DocumentInterruption::BodyTimeout)
+            {
+                let timeout_kind = if expired { "navigation deadline" } else { "document body timeout" };
+                self.retain_interrupted_document(interrupted);
+                if let Err(PageError::NetworkError(message)) = &mut result {
+                    message.push_str(&format!("; received HTML retained after {timeout_kind}"));
+                }
+            }
+        }
+        result
+    }
+
+    fn retain_interrupted_document(&mut self, interrupted: InterruptedDocument) {
+        let InterruptedDocument { response, method, referrer, body_complete, intercepted,
+            intercepted_document_url, .. } = interrupted;
+        let (text, encoding) = obscura_net::decode_response_with_name(&response.body, response.content_type());
+        let dom = parse_html(&text);
+        dom.mark_document_incomplete(true);
+        self.title = dom.query_selector("title").ok().flatten()
+            .map(|title| dom.text_content(title)).unwrap_or_default();
+        self.encoding = encoding.into();
+        self.content_type = base_content_type(response.content_type()).unwrap_or_default();
+        self.url = Some(if response.redirected_from.is_empty() {
+            intercepted_document_url.unwrap_or_else(|| response.url.clone())
+        } else { response.url.clone() });
+        self.referrer = referrer;
+        // No author/preload/frame code runs after the expired navigation. Drop
+        // frame handles before their isolate and create fresh globals lazily.
+        self.retire_render_resources();
+        self.pending_frame_work.clear();
+        self.frames.clear();
+        self.js = None;
+        self.suspended_started_script_ids.clear();
+        self.suspended_cdp_object_state = obscura_js::runtime::CdpObjectState::default();
+        self.dom = Some(dom);
+        self.lifecycle = LifecycleState::Failed;
+        self.document_timeline_origin = std::time::Instant::now();
+        self.navigation_timing.record("domLoading");
+        let document_url = self.url_string();
+        let request_id = self.record_network_event_inner(&document_url, &method,
+            "Document", response.status, &response.headers, response.body.len());
+        if let Some(event) = self.network_events.last_mut() {
+            event.intercepted = intercepted;
+            if !body_complete { event.error_text = Some("net::ERR_TIMED_OUT".into()); }
+        }
+        if body_complete {
+            self.navigation_timing.record("responseEnd");
+            self.store_response_body_with(request_id, response.body.len(), || {
+                CachedNetworkResponseBody::raw(&response.body, response.content_type())
+            });
+        }
     }
 
     /// Drive the JS event loop after navigation so deferred work can run:
@@ -3199,12 +3447,14 @@ impl Page {
     /// `add_completion_callback`. Returns as soon as the loop goes idle, or
     /// after `max_ms`. Without this the page is observed exactly as it stood at
     /// the load event, before any async work settles, which silently strands
-    /// timer-driven tests and dynamic pages.
+    /// timer-driven tests and dynamic pages. Document navigation queued by
+    /// that work is committed before returning, within the navigation limit.
     pub async fn settle(&mut self, max_ms: u64) {
         if max_ms == 0 {
             return;
         }
         let settle_started = std::time::Instant::now();
+        let mut navigations = 1;
         // Pump, then give any frame document that finished fetching a realm of
         // its own. Attaching one runs its scripts, which can start timers,
         // fetches and further frames, so keep alternating until no new frame
@@ -3231,7 +3481,24 @@ impl Page {
             {
                 self.queue_pending_render_resources();
             }
-            if !self.advance_frames().await {
+            let frame_work = self.advance_frames().await;
+            if self.has_pending_navigation() {
+                if navigations >= self.navigation_chain_limit() {
+                    self.take_pending_navigation_request();
+                    tracing::warn!("settle stopped after {} document navigations", navigations);
+                    break;
+                }
+                navigations += 1;
+                match self.process_pending_navigation().await {
+                    Ok(true) => continue,
+                    Ok(false) => {},
+                    Err(error) => {
+                        tracing::warn!("settle navigation failed: {}", error);
+                        break;
+                    }
+                }
+            }
+            if !frame_work {
                 break;
             }
         }
@@ -3259,7 +3526,8 @@ impl Page {
     /// Pump the event loop and retain the full requested wall-clock delay.
     /// The CLI uses this for an explicitly supplied `--wait`; callers asking
     /// for a fixed capture delay should not be silently shortened by adaptive
-    /// readiness heuristics.
+    /// readiness heuristics. A document navigation queued during the delay is
+    /// committed before returning.
     pub async fn settle_for_duration(&mut self, duration_ms: u64) {
         if duration_ms == 0 {
             return;
@@ -3272,6 +3540,11 @@ impl Page {
         // Their document scripts still run; only their own deferred work is
         // left for a later settle.
         self.advance_frames().await;
+        if self.has_pending_navigation() {
+            if let Err(error) = self.process_pending_navigation().await {
+                tracing::warn!("fixed settle navigation failed: {}", error);
+            }
+        }
     }
 
     /// Advance one wake-driven browser task for a continuously owned page.
@@ -3283,6 +3556,10 @@ impl Page {
         #[cfg(feature = "render")]
         {
             self.queue_pending_render_resources();
+        }
+        #[cfg(feature = "render")]
+        if self.finish_deferred_load_if_ready().await {
+            return Ok(false);
         }
         let reached_idle = match self.js.as_mut() {
             Some(js) => {
@@ -3336,11 +3613,17 @@ impl Page {
                     self.drain_render_resource_results();
                     return Ok(false);
                 }
+                if self.finish_deferred_load_if_ready().await {
+                    return Ok(false);
+                }
                 return Ok(true);
             }
             // Geometry this turn produced may have missed resources; start
             // their loads now.
             self.queue_pending_render_resources();
+            if self.finish_deferred_load_if_ready().await {
+                return Ok(false);
+            }
             return Ok(reached_idle && !frame_work);
         }
         #[cfg(not(feature = "render"))]
@@ -3368,6 +3651,37 @@ impl Page {
     /// replaceState. It stays part of the same document's entries.
     pub(crate) fn push_same_document_history(&mut self, url: String) {
         self.push_history_entry(url, false);
+    }
+
+    pub(crate) fn apply_history_update(&mut self, update: HistoryUpdate) {
+        let HistoryUpdate::Entries { start, index, old_length, truncate_forward, first, urls, .. } = update else { return; };
+        let Some(end) = first.checked_add(urls.len()) else { return; };
+        let length = if truncate_forward { end } else { old_length };
+        if first > old_length || index >= length || (!truncate_forward && end > old_length) { return; }
+        let current_url = self.url_string();
+        if urls.iter().any(|url| cross_scheme_to_file(&current_url, url)) { return; }
+        if self.history.is_empty() && start == 0 {
+            self.history.push(current_url);
+        }
+        let Some(document_end) = start.checked_add(old_length).filter(|&end| end <= self.history.len()) else { return; };
+        let Some(changed_end) = start.checked_add(end) else { return; };
+        self.history.splice(start + first..changed_end.min(document_end), urls);
+        self.document_history_start = start;
+        self.history_index = start + index;
+        if truncate_forward {
+            self.history.truncate(start + length);
+        }
+    }
+
+    /// Traverse an entry belonging to the live document without replacing its runtime.
+    pub fn traverse_same_document_history(&mut self, index: usize) -> bool {
+        self.sync_history_updates();
+        let Some(url) = self.history.get(index) else { return false; };
+        let expression = format!("globalThis.__obscuraHistory.traverse({}, {})", index,
+            serde_json::to_string(url).unwrap_or_default());
+        if self.evaluate(&expression) != serde_json::json!(true) { return false; }
+        self.sync_virtual_url();
+        true
     }
 
     fn push_history_entry(&mut self, url: String, new_document: bool) {
@@ -3402,6 +3716,13 @@ impl Page {
         self.history = history;
         self.history_index = index;
         self.document_history_start = index;
+        if self.history.is_empty() {
+            let url = self.url_string();
+            if let Some(js) = self.js.as_mut() {
+                let _ = js.execute_script("<reset-history>", &format!(
+                    "globalThis.__obscuraHistory.reset({})", serde_json::to_string(&url).unwrap_or_default()));
+            }
+        }
         self.sync_js_session_history();
     }
 
@@ -3449,10 +3770,13 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         initial_referrer: &str,
         initial_initiator: Option<&Url>,
+        progress: &DocumentProgress,
     ) -> Result<(), PageError> {
+        self.sync_history_updates();
         // file:// is a local file read. Every client route (CLI, CDP's
         // Page.navigate/reload/history and Target.createTarget, the MCP
         // tools) ends up here, so the context's opt-in is enforced once
@@ -3467,7 +3791,8 @@ impl Page {
         self.network_events.clear();
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
-        let mut current_body = body.to_string();
+        let mut current_body = body.to_vec();
+        let mut current_content_type = content_type.map(str::to_string);
         let mut document_referrer = initial_referrer.to_string();
         let mut document_initiator = initial_initiator.cloned();
         let chain_limit = self.navigation_chain_limit();
@@ -3477,12 +3802,14 @@ impl Page {
                 wait_until,
                 &current_method,
                 &current_body,
+                current_content_type.as_deref(),
                 &document_referrer,
                 document_initiator.as_ref(),
                 deadline,
+                progress,
             )
             .await?;
-            if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
+            if let Some((next_url, next_method, next_body, next_content_type)) = self.take_pending_navigation_request() {
                 if cross_scheme_to_file(&current_url, &next_url) {
                     // SOP gate. A web page must not be able to drive
                     // a navigation to file:// and then read the loaded
@@ -3516,6 +3843,7 @@ impl Page {
                 current_url = next_url;
                 current_method = next_method;
                 current_body = next_body;
+                current_content_type = next_content_type;
                 if chain + 1 == chain_limit {
                     // Hit the cap and the page still wants to keep
                     // chaining. Surface that as an error instead of
@@ -3535,19 +3863,20 @@ impl Page {
         url_str: &str,
         wait_until: crate::lifecycle::WaitUntil,
         method: &str,
-        body: &str,
+        body: &[u8],
+        content_type: Option<&str>,
         referrer: &str,
         initiator: Option<&Url>,
         deadline: tokio::time::Instant,
+        progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
         self.navigation_timing = NavigationTiming::default();
 
         // The previous document's background loads end with the document.
         self.retire_render_resources();
+        self.pending_load_deadline = None;
         self.lifecycle = LifecycleState::Loading;
-        self.referrer = referrer.to_string();
-        self.url = Some(url.clone());
         let page_id = self.id.as_str();
         self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
             && event.request_id.strip_prefix(page_id).is_some_and(|suffix| suffix.starts_with('.')));
@@ -3577,7 +3906,7 @@ impl Page {
                     );
                 }
 
-                if !self.context.robots_cache.is_allowed(&origin, url.path()) {
+                if !self.context.robots_cache.is_allowed(&origin, &url[url::Position::BeforePath..url::Position::AfterQuery]) {
                     self.lifecycle = LifecycleState::Failed;
                     return Err(PageError::NetworkError(format!(
                         "Blocked by robots.txt: {}",
@@ -3589,6 +3918,7 @@ impl Page {
 
         if url.scheme() == "about" {
             self.navigate_blank();
+            self.referrer = referrer.to_string();
             self.init_js();
             // Preloads (Page.addScriptToEvaluateOnNewDocument, the
             // Runtime.addBinding shim) must run on about:blank too —
@@ -3610,62 +3940,86 @@ impl Page {
         }
 
         self.navigation_timing.record("fetchStart");
-        let intercepted = self.intercept_navigation(&url, method, body, initiator).await.map_err(|error| {
-            self.lifecycle = LifecycleState::Failed; error
-        })?;
-        let was_intercepted = intercepted.is_some();
-        let response = if let Some(response) = intercepted { Ok(response) } else if url.scheme() == "data" {
-            let content_type = url_str
-                .strip_prefix("data:")
-                .and_then(|s| s.split(',').next())
-                .unwrap_or("text/html")
-                .split(';')
-                .next()
-                .unwrap_or("text/html")
-                .to_string();
-            let body_bytes = decode_data_uri(url_str).unwrap_or_default();
-            let mut headers = std::collections::HashMap::new();
-            headers.insert("content-type".to_string(), content_type);
-            Ok(obscura_net::Response {
-                url: url.clone(),
-                status: 200,
-                headers,
-                body: body_bytes,
-                redirected_from: Vec::new(),
+        let response = progress.scope(async {
+            let intercepted = self.intercept_navigation(&url, method, body, content_type, initiator).await.map_err(|error| {
+                self.lifecycle = LifecycleState::Failed; error
+            })?;
+            let was_intercepted = intercepted.is_some();
+            if let Some(response) = intercepted { Ok(response) } else if url.scheme() == "data" {
+                let content_type = url_str
+                    .strip_prefix("data:")
+                    .and_then(|s| s.split(',').next())
+                    .unwrap_or("text/html")
+                    .split(';')
+                    .next()
+                    .unwrap_or("text/html")
+                    .to_string();
+                let body_bytes = decode_data_uri(url_str).unwrap_or_default();
+                let mut headers = std::collections::HashMap::new();
+                headers.insert("content-type".to_string(), content_type);
+                Ok(obscura_net::Response {
+                    url: url.clone(),
+                    status: 200,
+                    headers,
+                    body: body_bytes,
+                    redirected_from: Vec::new(),
+                })
+            } else if method == "POST" || initiator.is_some() {
+                let headers = if let Some(content_type) = content_type {
+                    let mut headers = self.http_client.extra_headers.read().await.clone();
+                    #[cfg(feature = "stealth")]
+                    if let Some(client) = &self.stealth_client { headers = client.extra_headers.read().await.clone(); }
+                    headers.retain(|name, _| !name.eq_ignore_ascii_case("content-type"));
+                    headers.insert("Content-Type".into(), content_type.into());
+                    Some(headers)
+                } else { None };
+                self.fetch_navigation_from_document(
+                    &url, if method == "POST" { "POST" } else { "GET" },
+                    (method == "POST").then(|| body.to_vec()), headers, initiator,
+                ).await
+            } else {
+                self.do_fetch(&url).await
+            }
+            .map(|response| (response, was_intercepted))
+            .map_err(|e| {
+                self.lifecycle = LifecycleState::Failed;
+                self.navigation_blocked = matches!(&e, ObscuraNetError::Blocked(_));
+                PageError::NetworkError(e.to_string())
             })
-        } else if method == "POST" || initiator.is_some() {
-            self.fetch_navigation_from_document(
-                &url, if method == "POST" { "POST" } else { "GET" },
-                (method == "POST").then(|| body.as_bytes().to_vec()), None, initiator,
-            ).await
-        } else {
-            self.do_fetch(&url).await
-        }
-        .map_err(|e| {
-            self.lifecycle = LifecycleState::Failed;
-            PageError::NetworkError(e.to_string())
-        })?;
+        }).await;
+        let (response, was_intercepted) = response?;
         self.navigation_timing.record("responseEnd");
 
-        // Store binary main resources (images, PDFs, octet-stream) base64 so
-        // Network.getResponseBody returns intact bytes. A UTF-8-lossy text store
-        // corrupts them (issue #340). Text-like types stay as text.
-        let main_is_binary = !is_text_like_content_type(response.content_type());
-        self.record_network_event_with_body(
+        // Keep transport bytes for streams; DevTools decoding happens on read.
+        let request_id = self.record_network_event_inner(
             if was_intercepted && response.redirected_from.is_empty() { url.as_str() } else { response.url.as_str() },
             method,
             "Document",
             response.status,
             &response.headers,
-            &response.body,
-            main_is_binary,
+            response.body.len(),
         );
+        self.store_response_body_with(request_id, response.body.len(), || {
+            CachedNetworkResponseBody::raw(&response.body, response.content_type())
+        });
 
         if was_intercepted {
             if let Some(event) = self.network_events.last_mut() { event.intercepted = true; }
         }
-        if !response.redirected_from.is_empty() {
-            self.url = Some(response.url.clone());
+
+        // An HTTP error status with no body at all (a bare 429/403/503 from a
+        // rate limiter or WAF) is not a document. Chrome fails that navigation
+        // with net::ERR_HTTP_RESPONSE_CODE_FAILURE and shows its own error
+        // page, so Page.navigate / page.goto reject. Parsing the empty body
+        // instead commits `<html><head></head><body></body></html>` as a
+        // successful load and the block looks like an empty site. An error
+        // status that carries a body (a real 404 page) still renders.
+        if response.status >= 400 && response.body.is_empty() {
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::NetworkError(format!(
+                "net::ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP {} with an empty body for {}",
+                response.status, response.url
+            )));
         }
 
         // Honor the response charset: HTTP Content-Type → <meta charset> sniff
@@ -3695,6 +4049,8 @@ impl Page {
             .map(|title_id| dom.text_content(title_id))
             .unwrap_or_default();
 
+        self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
+        self.referrer = referrer.to_string();
         self.dom = Some(dom);
         self.init_js();
         let author_stylesheets = self.fetch_stylesheets().await;
@@ -3761,7 +4117,9 @@ impl Page {
         // bounded: navigation should not wait indefinitely for decorative
         // resources.
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+        } else {
             let warmup_ms = std::env::var("OBSCURA_RENDER_RESOURCE_WARMUP_MS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
@@ -3775,13 +4133,27 @@ impl Page {
         // listeners never registered, frameworks never bootstrapped,
         // page.click() handlers were no-ops. Now scripts run regardless
         // of waitUntil and DCL means "DOM parsed AND scripts executed".
-        self.execute_scripts().await;
+        if cfg!(feature = "render") && wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.execute_scripts_with_module_budget_deferred(None, Some(deadline), true).await;
+        } else {
+            self.execute_scripts_with_module_budget(None, Some(deadline)).await;
+        }
+        // A terminated synchronous V8 script can return without yielding to Tokio's timeout.
+        if tokio::time::Instant::now() >= deadline {
+            self.lifecycle = LifecycleState::Failed;
+            return Err(PageError::NetworkError(format!(
+                "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
+            )));
+        }
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
 
         #[cfg(feature = "render")]
-        {
+        if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            self.spawn_pending_render_resources();
+            self.drain_render_resource_results();
+        } else {
             // Page scripts and their bounded post-script event-loop pass can
             // create responsive images, inline styles, and @font-face rules
             // that did not exist during the parser warmup above. Discover them
@@ -3804,7 +4176,12 @@ impl Page {
         // client seeing a page with no frames at all.
         self.build_document_frames().await;
 
+        #[cfg(feature = "render")]
+        self.finish_deferred_load_if_ready().await;
+
         if wait_until == crate::lifecycle::WaitUntil::DomContentLoaded {
+            #[cfg(not(feature = "render"))]
+            { self.lifecycle = LifecycleState::Loaded; }
             return Ok(());
         }
 
@@ -3941,7 +4318,9 @@ impl Page {
     }
 
     pub fn navigate_blank(&mut self) {
+        self.navigation_blocked = false;
         self.navigation_timing = NavigationTiming::default();
+        self.pending_load_deadline = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
         self.frames.clear();
@@ -4005,29 +4384,26 @@ impl Page {
             .with_dom(|dom| {
                 let mut sources = Vec::new();
                 for id in dom.descendants(dom.document()) {
-                    let Some(node) = dom.get_node(id) else {
+                    // Read in place: `get_node` clones the node, and this
+                    // scan visits every node of the document on each warmup.
+                    let Some((is_style, inline_style, use_href)) = dom.with_node(id, |node| {
+                        let local = node.as_element().map(|element| element.local.as_ref());
+                        (
+                            local == Some("style"),
+                            node.get_attribute("style").map(ToString::to_string),
+                            (local == Some("use"))
+                                .then(|| node.get_attribute("href").or_else(|| node.get_attribute("xlink:href")))
+                                .flatten()
+                                .map(|href| format!("url({href})")),
+                        )
+                    }) else {
                         continue;
                     };
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "style")
-                    {
+                    if is_style {
                         sources.push(dom.text_content(id));
                     }
-                    if let Some(style) = node.get_attribute("style") {
-                        sources.push(style.to_string());
-                    }
-                    if node
-                        .as_element()
-                        .is_some_and(|element| element.local.as_ref() == "use")
-                    {
-                        if let Some(href) = node
-                            .get_attribute("href")
-                            .or_else(|| node.get_attribute("xlink:href"))
-                        {
-                            sources.push(format!("url({href})"));
-                        }
-                    }
+                    sources.extend(inline_style);
+                    sources.extend(use_href);
                 }
                 for sheet in dom.external_stylesheets().values() {
                     sources.extend(sheet.sources.iter().map(ToString::to_string));
@@ -4194,6 +4570,7 @@ impl Page {
         }
         let mut loaded = 0;
         self.spawn_pending_render_resources();
+        let had_pending = self.has_pending_render_resources();
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_millis(max_ms);
         let Some(notify) = self.js.as_ref().map(|js| js.render_resource_notify()) else {
             return loaded;
@@ -4208,7 +4585,9 @@ impl Page {
             notified.as_mut().enable();
             loaded += self.drain_render_resource_results();
             if !self.has_pending_render_resources() {
-                break;
+                if !had_pending || tokio::time::Instant::now() >= deadline { break; }
+                self.spawn_pending_render_resources();
+                if !self.has_pending_render_resources() { break; }
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 loaded += self.drain_render_resource_results();
@@ -4832,18 +5211,23 @@ impl Page {
     }
 
     fn store_response_body(&mut self, request_id: String, body: &[u8], base64_encoded: bool) {
+        self.store_response_body_with(request_id, body.len(), || CachedNetworkResponseBody::Bytes {
+            bytes: body.to_vec(), base64_encoded,
+        });
+    }
+
+    fn store_response_body_with(
+        &mut self,
+        request_id: String,
+        source_len: usize,
+        make_stored: impl FnOnce() -> CachedNetworkResponseBody,
+    ) {
         let max_entries = response_body_entry_limit();
         let max_bytes = response_body_byte_limit();
-        if max_entries == 0 || max_bytes == 0 || body.len() > max_bytes {
+        if max_entries == 0 || max_bytes == 0 || source_len > max_bytes {
             return;
         }
-        self.response_bodies.insert(
-            request_id.clone(),
-            StoredResponseBody {
-                body: body.to_vec(),
-                base64_encoded,
-            },
-        );
+        self.response_bodies.insert(request_id.clone(), make_stored());
         self.response_body_order.push_back(request_id);
         while self.response_body_order.len() > max_entries {
             if let Some(oldest) = self.response_body_order.pop_front() {
@@ -4853,49 +5237,29 @@ impl Page {
     }
 
     pub fn get_response_body(&self, request_id: &str) -> Option<StoredResponseBody> {
-        self.response_bodies.get(request_id).cloned().or_else(|| {
-            let body = self
-                .js
-                .as_ref()?
-                .get_network_response_body(request_id)?;
-            // The JS-side store holds the lossy/base64 text form; convert to
-            // raw bytes so the page-side store stays uniformly lazy.
-            let raw = if body.base64_encoded {
-                BASE64.decode(body.body.as_bytes()).ok()?
-            } else {
-                body.body.into_bytes()
-            };
-            Some(StoredResponseBody {
-                body: raw,
-                base64_encoded: body.base64_encoded,
-            })
+        let (body, base64_encoded) = if let Some(body) = self.response_bodies.get(request_id) {
+            body.raw_bytes()?
+        } else {
+            self.js.as_ref()?.get_network_response_body_raw(request_id)?
+        };
+        Some(StoredResponseBody { body, base64_encoded })
+    }
+
+    pub fn get_response_body_for_cdp(&self, request_id: &str) -> Option<StoredNetworkResponseBody> {
+        self.response_bodies.get(request_id).map(CachedNetworkResponseBody::decoded).or_else(|| {
+            self.js.as_ref()?.get_network_response_body(request_id)
         })
     }
 
-    /// Take a stored response body as raw bytes for CDP streaming
-    /// (Fetch.takeResponseBodyAsStream). Removes it from the in-memory cache and
-    /// transfers ownership to the caller, so a large body is held once and freed
-    /// when the stream is closed rather than lingering in this long-running
-    /// process (issue #360). Binary bodies are stored base64 (byte-exact); text
-    /// bodies return their UTF-8 bytes. Returns None if the body was never
-    /// cached (e.g. it exceeded OBSCURA_NETWORK_BODY_BUFFER_BYTES and was
-    /// dropped) or the id is unknown.
+    /// Transfer original response bytes to a CDP stream, removing the cached
+    /// entry. The body's MIME type and charset affect only the text getter.
+    /// Returns None for unknown, evicted, or oversized bodies.
     pub fn take_response_body_raw(&mut self, request_id: &str) -> Option<Vec<u8>> {
         if let Some(body) = self.response_bodies.remove(request_id) {
             self.response_body_order.retain(|id| id != request_id);
-            // Raw bytes are what this returns; the base64 flag only says how
-            // CDP would report the body, not how it is stored.
-            return Some(body.body);
+            return body.into_bytes();
         }
-        let b = self
-            .js
-            .as_ref()?
-            .get_network_response_body(request_id)?;
-        if b.base64_encoded {
-            BASE64.decode(b.body.as_bytes()).ok()
-        } else {
-            Some(b.body.into_bytes())
-        }
+        self.js.as_ref()?.take_network_response_body_raw(request_id)
     }
 
     /// Make the body stored under `from_id` also retrievable under `to_id`.
@@ -4938,18 +5302,8 @@ impl Page {
         // Completed module and JS requests must survive the realm's teardown.
         self.sync_js_network_events();
         let max_entries = response_body_entry_limit();
-        for (id, body) in self.js.as_ref().unwrap().take_network_response_bodies() {
-            // The JS-side store holds the lossy/base64 text form; convert to
-            // raw bytes so the page-side store stays uniformly lazy.
-            let raw = if body.base64_encoded {
-                BASE64.decode(body.body.as_bytes()).unwrap_or_default()
-            } else {
-                body.body.into_bytes()
-            };
-            self.response_bodies.insert(id.clone(), StoredResponseBody {
-                body: raw,
-                base64_encoded: body.base64_encoded,
-            });
+        for (id, body) in self.js.as_ref().unwrap().take_cached_network_response_bodies() {
+            self.response_bodies.insert(id.clone(), body);
             self.response_body_order.push_back(id);
         }
         while self.response_body_order.len() > max_entries {
@@ -5020,12 +5374,18 @@ impl Page {
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
+        self.take_pending_navigation_request().map(|(url, method, body, _)| (
+            url, method, String::from_utf8_lossy(&body).into_owned(),
+        ))
+    }
+
+    pub fn take_pending_navigation_request(&self) -> Option<(String, String, Vec<u8>, Option<String>)> {
         let js = self.js.as_ref()?;
-        let navigation = js.take_pending_navigation()?;
+        let navigation = js.take_pending_navigation_request()?;
         if let Ok(mut traversal) = self.pending_history_traversal.lock() {
             *traversal = js.take_pending_history_traversal();
         }
-        Some(navigation)
+        Some((navigation.url, navigation.method, navigation.body, navigation.content_type))
     }
 
     pub fn has_pending_navigation(&self) -> bool {
@@ -5037,7 +5397,8 @@ impl Page {
     /// Discard a queued document navigation and cancel retained resource loads.
     /// The CDP processor separately cancels its borrowed navigation future.
     pub fn stop_loading(&mut self) {
-        self.take_pending_navigation();
+        self.take_pending_navigation_request();
+        self.pending_load_deadline = None;
         #[cfg(feature = "render")]
         if let Some(js) = &mut self.js { js.stop_render_resource_loading(); }
     }
@@ -5144,8 +5505,8 @@ impl Page {
         Ok(self.process_pending_navigation_outcome().await? != PendingNavigationOutcome::None)
     }
 
-    /// Reject a document-driven cross-scheme jump to `file://` and restore
-    /// the virtual URL that the location setter changed before queuing it.
+    /// Reject a document-driven cross-scheme jump to `file://`. Location never
+    /// previewed the target, so the document keeps its URL as it is.
     pub fn reject_page_initiated_file_navigation(&mut self, target: &str) -> bool {
         let current_url = self.url_string();
         if !cross_scheme_to_file(&current_url, target) {
@@ -5156,22 +5517,13 @@ impl Page {
             current_url,
             target,
         );
-        if let Some(js) = self.js.as_mut() {
-            let _ = js.execute_script(
-                "<blocked-navigation>",
-                &format!(
-                    "globalThis.__virtualUrl = {};",
-                    serde_json::to_string(&current_url).unwrap_or_else(|_| "null".into())
-                ),
-            );
-        }
         true
     }
 
     pub async fn process_pending_navigation_outcome(
         &mut self,
     ) -> Result<PendingNavigationOutcome, PageError> {
-        if let Some((url, method, body)) = self.take_pending_navigation() {
+        if let Some((url, method, body, content_type)) = self.take_pending_navigation_request() {
             // SOP gate for navigations the page queued itself (a timer or
             // handler assigning location, a link click, a form submit). They
             // arrive here as a fresh first URL, so the chain gate in
@@ -5181,7 +5533,7 @@ impl Page {
             if self.reject_page_initiated_file_navigation(&url) {
                 return Ok(PendingNavigationOutcome::None);
             }
-            self.navigate_from_document(&url, &method, &body).await?;
+            self.navigate_from_document_request(&url, &method, &body, content_type.as_deref()).await?;
             Ok(PendingNavigationOutcome::Document)
         } else {
             // Fork: a page that routed itself through history has still
@@ -5202,21 +5554,23 @@ impl Page {
         method: &str,
         body: &str,
     ) -> Result<(), PageError> {
+        self.navigate_from_document_request(url, method, body.as_bytes(), None).await
+    }
+
+    pub async fn navigate_from_document_request(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), PageError> {
+        self.sync_history_updates();
         let initiator = self.url.clone();
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
-        let nav_timeout = self.navigation_timeout();
-        let nav_timeout_ms = duration_millis_u64(nav_timeout);
-        tokio::time::timeout(
-            nav_timeout,
-            self.navigate_with_wait_post_inner(
-                url, crate::lifecycle::WaitUntil::Load, method, body, &source_url, initiator.as_ref(),
-            ),
-        ).await.map_err(|_| {
-            self.lifecycle = crate::lifecycle::LifecycleState::Failed;
-            PageError::NetworkError(format!("navigation exceeded {nav_timeout_ms}ms deadline"))
-        })??;
+        self.within_navigation_deadline(url, crate::lifecycle::WaitUntil::Load,
+            method, body, content_type, &source_url, initiator.as_ref()).await?;
         self.push_history(self.url_string());
         Ok(())
     }
@@ -5267,7 +5621,7 @@ mod tests {
         register_linked_stylesheet_script, script_response_is_executable, split_css_imports,
         stylesheet_graph_is_origin_clean, truncate_on_char_boundary, url_matches_cdp_pattern,
         LoadedStylesheet, PendingFrameWork, StylesheetImport, DEFAULT_NAVIGATION_CHAIN_LIMIT,
-        Page, BrowserContext, LifecycleState, BASE64,
+        Page, BrowserContext, LifecycleState, HistoryUpdate, BASE64,
     };
     #[cfg(feature = "render")]
     use super::remaining_settle_resource_warmup_ms;
@@ -5309,7 +5663,7 @@ mod tests {
         assert_eq!(page.title, "Fulfilled");
         let document = page.network_events.iter().find(|event| event.resource_type == "Document").unwrap();
         assert_eq!(document.status, 201);assert!(document.intercepted);
-        assert_eq!(page.response_bodies.get(&document.request_id).unwrap().body, expected);
+        assert_eq!(page.get_response_body(&document.request_id).unwrap().body, expected);
         let mut set_cookies = document.response_headers.get("set-cookie").unwrap().lines().collect::<Vec<_>>();
         set_cookies.sort_unstable();
         assert_eq!(set_cookies, ["first=1; Path=/", "second=2; Path=/"]);
@@ -6088,6 +6442,88 @@ mod tests {
         assert_form_navigation_preserves_owning_document_metadata(false, true, true).await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_multipart_form_preserves_file_bytes_and_content_type() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut submitted = Vec::new();
+            for index in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 2048];
+                    let count = tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut chunk)).await.unwrap().unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                        if request.len() >= end + 4 + length { break; }
+                    }
+                }
+                let body = if index == 0 {
+                    "<form id=f method=post action=/upload enctype=multipart/form-data><input name=note value=hello><select name=choices multiple><option value=one selected>One</option><option value=two selected>Two</option></select><input name=upload type=file><input name=empty type=file></form><script>__obscura_setInputFiles(document.querySelector('[name=upload]'),[{name:'raw\"line\\n.bin',type:'application/octet-stream',b64:'AID/'}]);globalThis.FormData=function(){throw Error('overridden')};globalThis.File=function(){throw Error('overridden')};document.getElementById('f').querySelectorAll=null;document.getElementById('f').submit()</script>"
+                } else { submitted = request; "ok" };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+            submitted
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-form".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-form".into(), context);
+        page.navigate(&origin).await.unwrap();
+        let request = server.await.unwrap();
+        let end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let body = &request[end + 4..];
+        assert!(head.starts_with("post /upload "));
+        assert!(head.contains("content-type: multipart/form-data; boundary="));
+        assert!(body.windows(b"name=\"note\"".len()).any(|part| part == b"name=\"note\""));
+        for value in [b"one".as_slice(), b"two".as_slice()] {
+            let part = [b"name=\"choices\"\r\n\r\n".as_slice(), value].concat();
+            assert!(body.windows(part.len()).any(|bytes| bytes == part), "missing selected option");
+        }
+        assert!(body.windows(b"filename=\"raw%22line%0D%0A.bin\"".len()).any(|part| part == b"filename=\"raw%22line%0D%0A.bin\""));
+        assert!(body.windows(b"name=\"empty\"; filename=\"\"".len()).any(|part| part == b"name=\"empty\"; filename=\"\""));
+        assert!(body.windows(3).any(|part| part == [0, 128, 255]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercepted_multipart_continue_respects_explicit_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut bytes = [0; 2048];
+                let read = socket.read(&mut bytes).await.unwrap();
+                assert!(read > 0 && request.len() < 8192);
+                request.extend_from_slice(&bytes[..read]);
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await.unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network("multipart-intercept".into(), None, false, None, None, true));
+        let mut page = Page::new("multipart-intercept".into(), context);
+        let mut requests = page.enable_interception();
+        let resolver = tokio::spawn(async move {
+            let request = requests.recv().await.unwrap();
+            assert_eq!(request.headers.get("Content-Type").map(String::as_str), Some("multipart/form-data; boundary=test"));
+            request.resolver.send(obscura_js::ops::InterceptResolution::Continue {
+                url: None, method: None, headers: Some(std::collections::HashMap::new()), body: None,
+            }).unwrap();
+        });
+        page.intercept_navigation(&url, "POST", b"body", Some("multipart/form-data; boundary=test"), None).await.unwrap();
+        resolver.await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.contains("content-type: application/x-www-form-urlencoded\r\n"));
+        assert!(!request.contains("multipart/form-data"));
+    }
+
     #[cfg(feature = "stealth")]
     #[tokio::test(flavor = "current_thread")]
     async fn form_navigation_preserves_owning_document_metadata_in_stealth() {
@@ -6272,6 +6708,55 @@ mod tests {
             assert!(request.contains(&format!("referer: {source}\r\n")));
             assert!(!request.contains("\r\norigin:"));
         }
+    }
+
+    // A bare HTTP error (rate limiter, WAF) with no body must fail the
+    // navigation like Chrome's net::ERR_HTTP_RESPONSE_CODE_FAILURE instead of
+    // committing an empty document; an error status with a body still renders.
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_body_http_error_fails_navigation_but_error_page_renders() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 2048];
+                let length = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..length]);
+                let response = if request.starts_with("GET /blocked ") {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = "<html><body><h1>Not here</h1></body></html>";
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "empty-http-error".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("empty-http-error".to_string(), context);
+        let error = page
+            .navigate(&format!("http://{address}/blocked"))
+            .await
+            .expect_err("an empty 429 must not become an empty document");
+        assert!(error.to_string().contains("ERR_HTTP_RESPONSE_CODE_FAILURE"), "{error}");
+        assert!(error.to_string().contains("429"), "{error}");
+        assert_eq!(page.lifecycle, crate::LifecycleState::Failed);
+
+        page.navigate(&format!("http://{address}/missing")).await.unwrap();
+        let heading = page.evaluate("document.querySelector('h1').textContent");
+        assert_eq!(heading.as_str(), Some("Not here"));
     }
 
     // #1231: a text/plain or text/markdown response is a plain-text document.
@@ -6582,6 +7067,193 @@ mod tests {
         assert_eq!(page.url_string(), two);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_document_history_keeps_entries_when_the_cursor_moves() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-cursor");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { globalThis.marker=42; history.pushState({n:1}, '', '#one'); history.pushState({n:2}, '', '#two'); })()");
+        page.sync_virtual_url();
+        let entries = vec![url.to_string(), format!("{url}#one"), format!("{url}#two")];
+        assert_eq!(page.history, entries);
+        assert_eq!(page.history_index, 2);
+        page.evaluate("history.back()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, entries);
+        assert_eq!(page.history_index, 1);
+        assert_eq!(page.evaluate("[marker, history.state.n, history.length]"), serde_json::json!([42, 1, 3]));
+        page.evaluate("history.replaceState({n:3}, '', '#replaced')");
+        page.sync_virtual_url();
+        assert_eq!(page.history.len(), 3);
+        assert_eq!(page.history[1], format!("{url}#replaced"));
+        page.evaluate("history.forward()");
+        page.sync_virtual_url();
+        assert_eq!(page.history_index, 2);
+        assert_eq!(page.evaluate("history.state.n"), serde_json::json!(2.0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_document_history_keeps_distinct_entries_with_the_same_url() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-same-url");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { history.pushState({n:1}, ''); history.pushState({n:2}, ''); })()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![url.to_string(); 3]);
+        assert_eq!(page.history_index, 2);
+        page.evaluate("history.back()");
+        page.sync_virtual_url();
+        assert_eq!(page.history_index, 1);
+        assert_eq!(page.evaluate("history.state.n"), serde_json::json!(1.0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_document_history_sync_ignores_authored_json_serialization() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-json-override");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { history.pushState({n:1}, '', '#one'); JSON.stringify=()=> '\"forged\"'; Array.prototype.toJSON=()=> 'forged'; })()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![url.to_string(), format!("{url}#one")]);
+        assert_eq!(page.history_index, 1);
+        assert_eq!(page.url_string(), format!("{url}#one"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_keeps_native_document_position_when_authors_patch_array_map() {
+        let one = "data:text/html,<title>one</title>";
+        let two = "data:text/html,<title>two</title>";
+        let mut page = page_without_chain_limit("history-native-position");
+        page.navigate(one).await.unwrap();
+        page.navigate(two).await.unwrap();
+        page.evaluate("(() => { const map=Array.prototype.map; Array.prototype.map=function(...args){if(this.length===3 && this.every(v=>typeof v==='string' && /^\\d+$/.test(v)))throw new Error('authored map');return Reflect.apply(map,this,args);}; history.pushState(1,'','#one'); })()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![one.to_string(), two.to_string(), format!("{two}#one")]);
+        assert_eq!(page.history_index, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_metadata_is_bounded_by_entries() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-metadata");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { for(let i=0;i<10000;i++) history.replaceState(i, '', '#'+i); })()");
+        let update = page.js.as_mut().unwrap().take_history_update().unwrap();
+        assert!(matches!(update, HistoryUpdate::Entries { urls, .. }
+            if urls.len() == 1 && urls[0].len() < 512), "one entry must not retain a mutation log");
+        page.evaluate("history.replaceState(null, '', '#last')");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![format!("{url}#last")]);
+        assert_eq!(page.history_index, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_does_not_transfer_unchanged_entries() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-incremental-sync");
+        page.navigate(url).await.unwrap();
+        for index in 0..1000 {
+            page.evaluate(&format!("history.pushState({index}, '', '#{index}')"));
+            page.sync_virtual_url();
+        }
+        page.evaluate("history.replaceState(null, '', '#last')");
+        let update = page.js.as_mut().unwrap().take_history_update().unwrap();
+        assert!(matches!(update, HistoryUpdate::Entries { urls, .. }
+            if urls.len() == 1 && urls[0].len() < 512), "one changed entry must not transfer the unchanged history");
+        page.evaluate("history.replaceState(null, '', '#verified')");
+        page.sync_virtual_url();
+        assert_eq!(page.history.len(), 1001);
+        assert_eq!(page.history[0], url);
+        assert_eq!(page.history[1000], format!("{url}#verified"));
+        page.evaluate("history.go(-500)");
+        page.sync_virtual_url();
+        assert_eq!(page.history_index, 500);
+        assert_eq!(page.url_string(), format!("{url}#499"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_keeps_only_surviving_batched_changes() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-batched-changes");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { history.pushState(1, '', '#one'); history.pushState(2, '', '#two'); history.pushState(3, '', '#three'); })()");
+        page.sync_virtual_url();
+        page.evaluate("(() => { history.replaceState(4, '', '#discarded'); history.go(-2); history.pushState(5, '', '#last'); })()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![url.to_string(), format!("{url}#one"), format!("{url}#last")]);
+        assert_eq!(page.history_index, 2);
+        page.evaluate("(() => { history.back(); history.replaceState(6, '', '#changed'); history.forward(); })()");
+        page.sync_virtual_url();
+        assert_eq!(page.history, vec![url.to_string(), format!("{url}#changed"), format!("{url}#last")]);
+        assert_eq!(page.history_index, 2);
+        assert_eq!(page.url_string(), format!("{url}#last"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_does_not_commit_a_pending_location_navigation() {
+        let url = "data:text/html,<title>history</title>";
+        let mut page = page_without_chain_limit("history-location-preview");
+        page.navigate(url).await.unwrap();
+        page.evaluate("(() => { history.pushState(1, '', '#one'); location.href='https://example.org/next'; })()");
+        page.sync_history_updates();
+        assert_eq!(page.url_string(), format!("{url}#one"));
+        assert_eq!(page.history, vec![url.to_string(), format!("{url}#one")]);
+    }
+
+    // #1628: location used to report a script navigation's target at once and
+    // keep it when that navigation failed, while the old document stayed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_script_navigation_leaves_location_on_the_current_document() {
+        let url = "data:text/html,<title>current</title>";
+        let mut page = page_without_chain_limit("failed-location-navigation");
+        page.navigate(url).await.unwrap();
+        assert_eq!(page.evaluate("(() => { location.href = 'https://nonexistent-host.invalid/next'; return location.href; })()"),
+            serde_json::json!(url), "location keeps the current URL until a navigation commits");
+        assert!(page.process_pending_navigation().await.is_err());
+        assert_eq!(page.evaluate("[location.href, location.origin === new URL(document.URL).origin, document.URL, document.title]"),
+            serde_json::json!([url, true, url, "current"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_policy_refusal_state_tracks_the_latest_attempt() {
+        use crate::PageError;
+        let mut page = Page::new("navigation-policy-state".into(),
+            std::sync::Arc::new(BrowserContext::new("navigation-policy-context".into())));
+        let denied = "http://127.0.0.1:9/";
+        let error = page.navigate(denied).await.unwrap_err();
+        match error {
+            PageError::NetworkError(_) => {},
+            PageError::InvalidUrl(_) | PageError::ParseError(_) |
+            PageError::TooManyClientNavigations(_) => panic!("policy refusals keep the existing network error variant"),
+        }
+        assert!(page.navigation_was_blocked());
+        page.navigate("data:text/html,<title>permitted</title>").await.unwrap();
+        assert!(!page.navigation_was_blocked());
+        assert!(page.navigate(denied).await.is_err());
+        assert!(page.navigation_was_blocked());
+        page.navigate_blank();
+        assert!(!page.navigation_was_blocked());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_urls_keep_the_committed_origin_during_pending_navigation() {
+        let mut page = import_map_test_page("history-committed-origin", "http://example.com/current", "<title>history</title>");
+        let result = page.evaluate("(() => { location.href='https://other.example/next'; let error=null; try { history.pushState({}, '', 'https://other.example/spoof'); } catch(e) { error=e.name; } history.pushState({n:1}, '', '/kept'); location.href='https://other.example/again'; history.replaceState({n:2}, ''); return {error,href:location.href,state:history.state}; })()");
+        assert_eq!(result, serde_json::json!({"error":"SecurityError","href":"http://example.com/kept","state":{"n":2}}));
+        page.sync_history_updates();
+        assert_eq!(page.url_string(), "http://example.com/kept");
+        assert!(page.history.iter().all(|url| url.starts_with("http://example.com/")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn history_sync_rejects_non_url_page_values() {
+        let mut page = page_without_chain_limit("history-url-type");
+        page.navigate("data:text/html,<title>history</title>").await.unwrap();
+        page.evaluate("globalThis.__virtualUrl = new Array(100000)");
+        assert!(matches!(page.js.as_mut().unwrap().take_history_update().unwrap(),
+            HistoryUpdate::Url(url) if url.is_empty()));
+    }
+
     /// Same-document entries sit between the documents: a push drops the
     /// forward documents, and back() past the document's own entries loads
     /// the previous document.
@@ -6605,7 +7277,8 @@ mod tests {
         page.evaluate("history.go(-2)");
         assert!(!page.process_pending_navigation().await.unwrap());
         page.evaluate("history.back()");
-        assert!(!page.process_pending_navigation().await.unwrap());
+        assert!(page.process_pending_navigation().await.unwrap());
+        assert_eq!(page.url_string(), one);
         assert_eq!(page.evaluate("location.hash"), serde_json::json!(""));
     }
 
@@ -6634,6 +7307,85 @@ mod tests {
         let mut page = super::Page::new(name.to_string(), context);
         page.set_navigation_chain_limit(limit);
         page
+    }
+
+    async fn assert_timer_reload_commits_during_settle(fixed_duration: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/challenge", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (title, body) in [
+                ("Challenge", "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>"),
+                ("Passed", "Passed"),
+            ] {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = format!("<title>{title}</title><body>{body}</body>");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let mut page = chain_page("timer-reload-settle", 3);
+        page.navigate(&url).await.unwrap();
+        assert_eq!(page.title, "Challenge");
+        let started = std::time::Instant::now();
+        if fixed_duration {
+            page.settle_for_duration(500).await;
+            assert!(started.elapsed() >= std::time::Duration::from_millis(500));
+        } else {
+            page.settle(1_000).await;
+        }
+        assert_eq!(page.title, "Passed");
+        assert_eq!(page.url_string(), url);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_commits_timer_reload() {
+        assert_timer_reload_commits_during_settle(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_settle_commits_timer_reload_and_keeps_duration() {
+        assert_timer_reload_commits_during_settle(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn adaptive_settle_bounds_timer_reload_chain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/reload", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3), listener.accept(),
+                ).await.unwrap().unwrap();
+                let mut request = [0; 2048];
+                socket.read(&mut request).await.unwrap();
+                let html = "<title>Reload</title><script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len(),
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(100), listener.accept(),
+            ).await.is_err(), "settle followed a reload past the chain limit");
+        });
+        let mut page = chain_page("timer-reload-chain", 2);
+        page.navigate(&url).await.unwrap();
+        page.settle(1_000).await;
+        assert!(!page.has_pending_navigation());
+        server.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7260,6 +8012,136 @@ mod tests {
         assert!(!script_response_is_executable(500));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_scripts_execute_fulfilled_bodies_before_transport() {
+        use obscura_js::ops::InterceptResolution;
+        use std::sync::atomic::Ordering;
+        let (url, script_requests) = spawn_script_resource_cache_server(false);
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "parser-script-interception".into(), None, false, None, None, true,
+        ));
+        let mut page = Page::new("parser-script-interception".into(), context);
+        page.intercept_block_patterns = vec!["*/shared.js".into()];
+        let mut requests = page.enable_interception();
+        let mut intercepted = 0;
+        {
+            let navigation = page.navigate(&url);
+            tokio::pin!(navigation);
+            loop {
+                tokio::select! {
+                    result = &mut navigation => { result.unwrap(); break; }
+                    request = requests.recv() => {
+                        let request = request.unwrap();
+                        assert_eq!(request.resource_type, "Script");
+                        intercepted += 1;
+                        request.resolver.send(InterceptResolution::Fulfill {
+                            status: 200,
+                            headers: [("content-type".into(), "application/javascript".into())].into(),
+                            body: "not the script body".into(),
+                            body_base64: BASE64.encode("globalThis.__runs += 10;"),
+                        }).ok().unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__runs").unwrap(),
+            serde_json::json!(320.0), "every parser script must execute its fulfilled body");
+        assert_eq!(intercepted, 32);
+        assert_eq!(script_requests.load(Ordering::SeqCst), 0,
+            "fulfilled scripts must never reach the origin server");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_script_interception_continues_with_request_local_overrides() {
+        assert_parser_script_request_overrides(false).await;
+    }
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_script_interception_continues_with_stealth_transport() {
+        assert_parser_script_request_overrides(true).await;
+    }
+
+    async fn assert_parser_script_request_overrides(stealth: bool) {
+        use obscura_js::ops::InterceptResolution;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/changed.js", listener.local_addr().unwrap());
+        let body = "globalThis.__continued = true;";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new(); let mut chunk = [0; 4096];
+            loop {
+                let length = socket.read(&mut chunk).await.unwrap(); assert!(length > 0);
+                bytes.extend_from_slice(&chunk[..length]);
+                if bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                    .is_some_and(|end| bytes.len() >= end + 7) { break; }
+            }
+            let head = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+            assert!(head.starts_with("post /changed.js http/1.1"));
+            assert!(head.contains("x-script-probe: isolated"));
+            assert!(bytes.ends_with(&[0, 255, 128]));
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "continued-parser-script".into(), None, stealth, None, None, true,
+        ));
+        let mut page = Page::new("continued-parser-script".into(), context);
+        let mut requests = page.enable_interception();
+        let (result, id) = tokio::join!(page.navigate("http://127.0.0.1:9/initial"), async {
+            let document = requests.recv().await.unwrap();
+            assert_eq!(document.resource_type, "Document");
+            document.resolver.send(InterceptResolution::Fulfill { status: 200,
+                headers: [("content-type".into(), "text/html".into())].into(),
+                body: "<!doctype html><script src='/original.js'></script>".into(),
+                body_base64: String::new() }).ok().unwrap();
+            let script = requests.recv().await.unwrap();
+            assert_eq!(script.resource_type, "Script");
+            let id = script.request_id;
+            script.resolver.send(InterceptResolution::Continue { url: Some(target),
+                method: Some("POST".into()), body: Some(vec![0, 255, 128]),
+                headers: Some([("x-script-probe".into(), "isolated".into())].into()) }).ok().unwrap();
+            id
+        });
+        result.unwrap(); server.await.unwrap();
+        assert_eq!(page.js.as_mut().unwrap().evaluate("globalThis.__continued").unwrap(), serde_json::json!(true));
+        let event = page.network_events.iter().find(|event| event.request_id == id).unwrap();
+        assert!(event.intercepted); assert_eq!(event.method, "POST");
+        assert_eq!(page.get_response_body(&id).unwrap().body, body.as_bytes());
+        assert!(page.http_client.extra_headers.read().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parser_script_interception_rejects_private_rewrites_and_explicit_failures() {
+        use obscura_js::ops::InterceptResolution;
+        for rewrite in [false, true] {
+            let context = Arc::new(BrowserContext::with_storage_and_network(
+                "blocked-parser-script".into(), None, false, None, None, false,
+            ));
+            let mut page = Page::new("blocked-parser-script".into(), context);
+            let mut requests = page.enable_interception();
+            let (result, id) = tokio::join!(page.navigate("http://example.test/"), async {
+                let document = requests.recv().await.unwrap();
+                document.resolver.send(InterceptResolution::Fulfill { status: 200,
+                    headers: [("content-type".into(), "text/html".into())].into(),
+                    body: "<!doctype html><script src='/original.js'></script>".into(),
+                    body_base64: String::new() }).ok().unwrap();
+                let script = requests.recv().await.unwrap(); let id = script.request_id;
+                let resolution = if rewrite { InterceptResolution::Continue {
+                    url: Some("http://127.0.0.1:9/rewritten.js".into()),
+                    method: None, headers: None, body: None,
+                } } else { InterceptResolution::Fail { reason: "Aborted".into() } };
+                script.resolver.send(resolution).ok().unwrap(); id
+            });
+            result.unwrap();
+            let event = page.network_events.iter().find(|event| event.request_id == id).unwrap();
+            assert!(event.intercepted); assert_eq!(event.status, 0);
+            let error = event.error_text.as_deref().unwrap();
+            if rewrite { assert!(error.contains("private") || error.contains("forbidden"), "{error}"); }
+            else { assert!(error.contains("net::ERR_ABORTED"), "{error}"); }
+        }
+    }
+
     /// Issue #678: `localStorage` belongs to the BrowserContext and
     /// `sessionStorage` to the Page, so both survive the realm rebuild that
     /// `init_js` performs on every navigation. The fixture serves one origin on
@@ -7680,6 +8562,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn fetched_frame_window_event_handler_assignments_use_the_real_window() {
+        let (base, mut requests) = spawn_form_target_server().await;
+        let mut page = import_map_test_page("frame-window-handlers", &base,
+            "<html><body><iframe src='/child'></iframe></body></html>");
+        pump_srcdoc_frames(&mut page).await;
+        assert_eq!(requests.try_recv().unwrap().0, "GET /child HTTP/1.1");
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const child = document.querySelector('iframe').contentWindow;
+            let calls = 0; const fn = function(event) { if (this === child.window && event.type === 'message') calls++; };
+            child.onmessage = fn;
+            const same = child.onmessage === fn;
+            child.eval("dispatchEvent(new MessageEvent('message', {data:'hello'}))");
+            child.onmessage = null;
+            child.eval("dispatchEvent(new MessageEvent('message', {data:'ignored'}))");
+            return [same, calls, child.onmessage === null, typeof window.onmessage];
+        })()"#).unwrap(), serde_json::json!([true,1,true,"object"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn form_submission_to_named_iframe_keeps_the_top_document() {
         let (base, mut requests) = spawn_form_target_server().await;
         for method in ["GET", "POST"] {
@@ -7807,6 +8708,29 @@ mod tests {
         })()"#).unwrap().as_f64(), Some(7.0), "existing parent frames see updated initialization scripts");
     }
 
+    #[test]
+    fn document_close_completes_written_blank_iframe_before_returning() {
+        let mut page = import_map_test_page("written-blank-frame", "https://parent.test", "<body></body>");
+        assert_eq!(page.evaluate_script(r#"(() => {
+            const loads = [];
+            const frame = document.createElement('iframe');
+            frame.onload = () => loads.push([
+                frame.contentDocument.getElementById('x')?.textContent ?? null,
+                frame.contentDocument.readyState,
+            ]);
+            document.body.appendChild(frame);
+            const child = frame.contentDocument;
+            child.open();
+            child.write('<div id="x">ok</div>');
+            child.close();
+            child.close();
+            return [loads, child.readyState, frame.contentDocument === child,
+                child.getElementById('x')?.textContent];
+        })()"#).unwrap(), serde_json::json!([
+            [[null, "complete"], ["ok", "complete"]], "complete", true, "ok"
+        ]));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn iframe_srcdoc_loads_parser_and_inserted_documents_in_their_own_realms() {
         let mut page = import_map_test_page("srcdoc", "https://parent.test",
@@ -7836,6 +8760,43 @@ mod tests {
             "https://assets.test/dir/", "https://assets.test/dir/next", "parent", "undefined",
             [["about:srcdoc", "yes", 42]], true, "CSS1Compat"]));
         assert_eq!(page.frame_urls(), vec!["about:srcdoc", "about:srcdoc"]);
+    }
+
+    /// A child realm's node ids index its own document. Native ops that
+    /// resolved the page's document instead left a frame's `<img>` without a
+    /// load or error event, returned a null 2D context for a frame's canvas,
+    /// and silently dropped every script that frame code inserted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframe_realm_node_ops_resolve_the_frame_document() {
+        let mut page = import_map_test_page("frame-node-ops", "https://parent.test",
+            "<body><p>parent</p></body>");
+        page.evaluate_script(r#"(() => {
+            const frame = document.createElement('iframe'); frame.id = 'child';
+            frame.srcdoc = `<body><script>
+                globalThis.results = {};
+                const ctx = document.createElement('canvas').getContext('2d');
+                results.canvas = ctx ? 'context' : 'null';
+                const inserted = document.createElement('script');
+                inserted.textContent = 'results.script = "ran"';
+                document.head.appendChild(inserted);
+                const image = new Image();
+                image.onload = () => { results.image = 'load'; };
+                image.onerror = () => { results.image = 'error'; };
+                image.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+            <\/script></body>`;
+            document.body.appendChild(frame);
+            return 1;
+        })()"#).unwrap();
+        pump_srcdoc_frames(&mut page).await;
+        let mut value = serde_json::Value::Null;
+        for _ in 0..20 {
+            value = page.evaluate_script(
+                "JSON.stringify(document.getElementById('child').contentWindow.results)").unwrap();
+            if value.as_str().is_some_and(|json| json.contains("image")) { break; }
+            page.js.as_mut().unwrap().run_event_loop_bounded(20).await.unwrap();
+        }
+        let results: serde_json::Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+        assert_eq!(results, serde_json::json!({"canvas": "context", "script": "ran", "image": "load"}));
     }
 
     /// A page script can call a frame's own Location methods (lazy-load
@@ -7870,6 +8831,24 @@ mod tests {
         page.advance_frames().await;
         page.evaluate_script("stale.location.assign('https://other.test/');1").unwrap();
         assert!(!page.has_pending_navigation(),"a discarded child cannot navigate the top document");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frame_multipart_submission_does_not_expose_file_bytes_to_parent() {
+        let mut page = import_map_test_page("frame-multipart-isolation", "https://parent.test",
+            "<iframe sandbox='allow-scripts allow-forms' srcdoc='<form action=/upload method=post enctype=multipart/form-data><input name=file type=file></form>'></iframe>");
+        pump_srcdoc_frames(&mut page).await;
+        page.evaluate_script("globalThis.leaked=false;document.querySelector('iframe')._loadIframeSrc=function(url,submission){globalThis.leaked=JSON.stringify(submission)};true").unwrap();
+        assert_eq!(page.evaluate_in_frame(0, r#"(() => {
+            const input = document.querySelector('[type=file]');
+            __obscura_setInputFiles(input, [{name:'private.bin', b64:'AID/'}]);
+            let randomCalls = 0;
+            Math.random = () => { randomCalls++; return 0; };
+            try { document.querySelector('form').submit(); return ['submitted', randomCalls]; }
+            catch (error) { return [error.name, randomCalls]; }
+        })()"#).unwrap(), serde_json::json!(["NotSupportedError", 0]));
+        page.advance_frames().await;
+        assert_eq!(page.evaluate_script("globalThis.leaked").unwrap(), serde_json::json!(false));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7923,9 +8902,11 @@ mod tests {
         let mut page = import_map_test_page("srcdoc-sandbox", "https://parent.test", "<body></body>");
         page.evaluate_script(r#"(() => {
             globalThis.escaped = false;
-            for (const [id, policy] of [['opaque', 'ALLOW-SCRIPTS'], ['inert', 'ALLOW-SAME-ORIGIN']]) {
+            for (const [id, policy] of [['opaque', 'ALLOW-SCRIPTS'], ['inert', 'ALLOW-SAME-ORIGIN'],
+                ['opaque-property', 'ALLOW-SCRIPTS'], ['inert-property', 'ALLOW-SAME-ORIGIN']]) {
                 const f = document.createElement('iframe'); f.id = id;
-                f.setAttribute('sandbox', policy);
+                if (id.endsWith('-property')) f.sandbox = policy;
+                else f.setAttribute('sandbox', policy);
                 f.srcdoc = '<button onclick="parent.escaped=true">hello</button><script>globalThis.ran=true;try{parent.escaped=true}catch(e){}</script><noscript><i>fallback</i></noscript>';
                 document.body.appendChild(f);
             }
@@ -7933,16 +8914,23 @@ mod tests {
         })()"#).unwrap();
         pump_srcdoc_frames(&mut page).await;
         assert_eq!(page.evaluate_script(r#"(() => {
-            const opaque = document.getElementById('opaque');
-            const inert = document.getElementById('inert');
-            inert.contentDocument.querySelector('button').click();
-            return [opaque.contentDocument === null, inert.contentDocument.URL,
-                inert.contentDocument.querySelector('button').textContent,
-                typeof inert.contentWindow.ran, escaped,
-                inert.contentDocument.querySelector('noscript i')?.textContent];
-        })()"#).unwrap(), serde_json::json!([true, "about:srcdoc", "hello", "undefined", false, "fallback"]));
-        assert_eq!(page.evaluate_in_frame(0, "[document.URL, globalThis.ran, location.origin]").unwrap(),
-            serde_json::json!(["about:srcdoc", true, "null"]));
+            return ['', '-property'].map(suffix => {
+                const opaque = document.getElementById('opaque' + suffix);
+                const inert = document.getElementById('inert' + suffix);
+                inert.contentDocument.querySelector('button').click();
+                return [opaque.contentDocument === null, inert.contentDocument.URL,
+                    inert.contentDocument.querySelector('button').textContent,
+                    typeof inert.contentWindow.ran, escaped,
+                    inert.contentDocument.querySelector('noscript i')?.textContent];
+            });
+        })()"#).unwrap(), serde_json::json!([
+            [true, "about:srcdoc", "hello", "undefined", false, "fallback"],
+            [true, "about:srcdoc", "hello", "undefined", false, "fallback"],
+        ]));
+        for index in [0, 2] {
+            assert_eq!(page.evaluate_in_frame(index, "[document.URL, globalThis.ran, location.origin]").unwrap(),
+                serde_json::json!(["about:srcdoc", true, "null"]));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8539,6 +9527,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn eof_scripts_are_not_fetched_or_executed() {
+        use std::sync::atomic::Ordering;
+
+        for module in [false, true] {
+            for external in [false, true] {
+                for complete in [false, true] {
+                    let (url, requests) = spawn_script_resource_cache_server(false);
+                    let mut page = frame_page("eof-script");
+                    page.url = Some(url::Url::parse(&url).unwrap());
+                    let kind = if module { "type=module" } else { "" };
+                    let source = if external { "src=/shared.js" } else { "" };
+                    let end = if complete { "</script>" } else { "" };
+                    page.dom = Some(parse_html(&format!(
+                        "<!doctype html><body><script {kind} {source}>globalThis.__runs=(globalThis.__runs||0)+1;{end}"
+                    )));
+                    page.init_js();
+                    page.execute_scripts().await;
+                    assert_eq!(
+                        page.js.as_mut().unwrap().evaluate("globalThis.__runs||0").unwrap(),
+                        serde_json::json!(if complete { 1.0 } else { 0.0 }),
+                        "module={module}, external={external}, complete={complete}"
+                    );
+                    assert_eq!(requests.load(Ordering::SeqCst), usize::from(complete && external));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn suspend_resume_preserves_document_script_start_state() {
         let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
             "script-state-suspend".to_string(),
@@ -8739,6 +9756,68 @@ mod tests {
         assert_eq!(result.value, Some(serde_json::json!(2.0)));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn nomodule_classic_scripts_do_not_run() {
+        let mut page = import_map_test_page(
+            "nomodule",
+            "http://127.0.0.1:9",
+            r#"<html><head>
+                <script>globalThis.__ran = ['classic'];</script>
+                <script nomodule>globalThis.__ran.push('nomodule-inline');</script>
+                <script type="module">globalThis.__ran.push('module');</script>
+                <script nomodule type="text/javascript">globalThis.__ran.push('nomodule-typed');</script>
+                <script>
+                  const dynamic = document.createElement('script');
+                  dynamic.setAttribute('nomodule', '');
+                  dynamic.textContent = "globalThis.__ran.push('nomodule-dynamic')";
+                  document.head.appendChild(dynamic);
+                  const plain = document.createElement('script');
+                  plain.textContent = "globalThis.__ran.push('dynamic')";
+                  document.head.appendChild(plain);
+                </script>
+            </head><body></body></html>"#,
+        );
+        page.execute_scripts_with_module_budget(None, None).await;
+        let ran = page.js.as_mut().unwrap().evaluate("globalThis.__ran").unwrap();
+        assert_eq!(ran, serde_json::json!(["classic", "dynamic", "module"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigation_deadline_interrupts_a_blocking_inline_script() {
+        let mut page = import_map_test_page(
+            "script-deadline",
+            "http://127.0.0.1:9",
+            "<html><script>const end = Date.now() + 5000; while (Date.now() < end) {}</script></html>",
+        );
+        let started = std::time::Instant::now();
+        page.execute_scripts_with_module_budget(
+            None,
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+        ).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn foreign_xmlns_attribute_has_no_prefix() {
+        let mut page = import_map_test_page(
+            "xmlns",
+            "http://127.0.0.1:9",
+            r#"<html><body><div id=w><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg></div></body></html>"#,
+        );
+        page.execute_scripts_with_module_budget(None, None).await;
+        let result = page.js.as_mut().unwrap().evaluate(r#"(() => {
+            const attr = document.querySelector('svg').attributes[0];
+            return [attr.name, attr.localName, attr.prefix, attr.namespaceURI,
+                document.getElementById('w').innerHTML,
+                document.querySelector('svg').getAttribute('xmlns')];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            "xmlns", "xmlns", null, "http://www.w3.org/2000/xmlns/",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"></svg>"#,
+            "http://www.w3.org/2000/svg"
+        ]));
+    }
+
     fn import_map_test_page(name: &str, base: &str, html: &str) -> super::Page {
         let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
             name.to_string(),
@@ -8798,7 +9877,7 @@ mod tests {
                 globalThis.__shared_deadline_completed = true;
             </script></head><body></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(Some(350)).await;
+        page.execute_scripts_with_module_budget(Some(350), None).await;
 
         assert_eq!(
             request_rx
@@ -8864,7 +9943,7 @@ mod tests {
                 </script>
             </head><body></body></html>"#,
         );
-        page.execute_scripts_with_module_budget(Some(300)).await;
+        page.execute_scripts_with_module_budget(Some(300), None).await;
 
         assert_eq!(
             page.js
@@ -9284,16 +10363,16 @@ mod tests {
     async fn document_write_external_script_blocks_later_parser_scripts() {
         let (base, requests) = spawn_delayed_classic_script_server(
             std::time::Duration::from_millis(75),
-            "globalThis.__writtenOrder.push('external'); globalThis.__writtenValue = 1;",
+            "globalThis.__writtenOrder.push('external'); let __writtenValue = 1;",
         );
         let html = format!(
             r#"<html><body>
                 <script>globalThis.__writtenOrder = [];</script>
                 <script>
                     document.write('<script src="{base}/written.js"><\/script>');
-                    document.write('<script>globalThis.__writtenOrder.push("written:" + String(globalThis.__writtenValue));<\/script>');
+                    document.write('<script>const __writtenInlineValue = 2; globalThis.__writtenOrder.push("written:" + String(__writtenValue));<\/script>');
                 </script>
-                <script>globalThis.__writtenOrder.push('after:' + String(globalThis.__writtenValue));</script>
+                <script>globalThis.__writtenOrder.push('after:' + String(__writtenValue) + ':' + __writtenInlineValue);</script>
             </body></html>"#,
         );
         let mut page = import_map_test_page(
@@ -9316,7 +10395,7 @@ mod tests {
                 .unwrap()
                 .evaluate("globalThis.__writtenOrder")
                 .unwrap(),
-            serde_json::json!(["external", "written:1", "after:1"]),
+            serde_json::json!(["external", "written:1", "after:1:2"]),
         );
     }
 
@@ -10008,6 +11087,82 @@ mod tests {
         (address, seen_rx)
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn domcontentloaded_returns_before_a_slow_image_and_load_waits_for_it() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        std::thread::spawn(move || {
+                            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                            let mut request = [0u8; 2048];
+                            let read = stream.read(&mut request).unwrap_or(0);
+                            let is_image = String::from_utf8_lossy(&request[..read]).starts_with("GET /slow.svg ");
+                            let (content_type, body): (&str, &[u8]) = if is_image {
+                                std::thread::sleep(std::time::Duration::from_millis(700));
+                                ("image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#)
+                            } else {
+                                ("text/html", br#"<script>window.__loaded=false;addEventListener('load',()=>window.__loaded=true);setTimeout(()=>window.__tick=true,300)</script><img src="/slow.svg">"#)
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.write_all(body);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "dcl-image".into(), None, false, None, None, true,
+        ));
+        let url = format!("http://{address}/page");
+        let mut page = super::Page::new("dcl-image".into(), context.clone());
+        page.set_navigation_timeout(std::time::Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::DomContentLoaded).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(400),
+            "DOMContentLoaded waited for an image: {:?}", started.elapsed());
+        assert_eq!(page.lifecycle, super::LifecycleState::DomContentLoaded);
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("interactive:false"));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert!(page.has_pending_render_resources());
+        assert!(!page.finish_deferred_load_if_ready().await,
+            "a script deadline must not release the image load blocker");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while page.lifecycle != super::LifecycleState::Loaded {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load fired while the image was still pending: {:?}", started.elapsed());
+        assert_eq!(page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
+
+        let mut load_page = super::Page::new("load-image".into(), context);
+        let started = std::time::Instant::now();
+        load_page.navigate_with_wait(&url, crate::lifecycle::WaitUntil::Load).await.unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(650),
+            "load returned before the image: {:?}", started.elapsed());
+        assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
+            serde_json::json!("complete:true"));
+    }
+
     /// A page with a transport and one `<img>`, wired the way `init_js` does
     /// it (transport installed on the runtime before page script runs).
     #[cfg(feature = "render")]
@@ -10065,6 +11220,46 @@ mod tests {
             loadable.len() + rejected.len(),
             super::MAX_STYLESHEET_RESOURCES
         );
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn render_resource_warmup_continues_after_a_full_batch() {
+        let (address, seen_rx) = spawn_delayed_svg_server(0, 8);
+        let page_url = format!("http://{address}/page");
+        let mut page = page_with_transport_and_image("warmup-progress", &page_url, &format!("http://{address}/0.svg"));
+        let mut html = String::from("<body>");
+        for index in 0..129 {
+            html.push_str(&format!("<img src='http://{address}/{index}.svg'>"));
+        }
+        page.js.as_mut().unwrap().set_dom(parse_html(&html));
+        assert_eq!(page.prepare_screenshot_resources(3_000).await, 129,
+            "finishing a bounded batch must schedule the remaining document resources");
+        assert_eq!(seen_rx.try_iter().count(), 129);
+        assert!(page.js.as_ref().unwrap().pending_render_image_urls().is_empty());
+        assert!(!page.has_pending_render_resources());
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn render_resource_warmup_restores_evicted_viewport_images_before_capture() {
+        let (address, _seen_rx) = spawn_delayed_svg_server(0, 8);
+        let page_url = format!("http://{address}/page");
+        let mut page = page_with_transport_and_image("warmup-visible", &page_url, &format!("http://{address}/0.svg"));
+        let mut html = String::from(r#"<body style="margin:0;display:grid;grid-template-columns:repeat(10,6px)">"#);
+        for index in 0..640 {
+            html.push_str(&format!("<img width='6' height='6' src='http://{address}/{index}.svg'>"));
+        }
+        page.js.as_mut().unwrap().set_dom(parse_html(&html));
+        assert!(page.prepare_screenshot_resources(3_000).await >= 640);
+        assert!(page.js.as_ref().unwrap().pending_render_image_urls().is_empty());
+        let png = page.screenshot(page.viewport).unwrap();
+        let bitmap = image::load_from_memory(&png).unwrap().to_rgb8();
+        for (x, y) in [(3, 3), (57, 3), (3, 75), (57, 75)] {
+            let pixel = bitmap.get_pixel(x, y);
+            assert!(pixel[0] > 240 && pixel[1] < 20 && pixel[2] < 20,
+                "the first capture must retain prepared visible pixels at ({x},{y}): {pixel:?}");
+        }
     }
 
     #[cfg(feature = "render")]
@@ -10746,6 +11941,162 @@ mod tests {
         let js = page.js.as_ref().unwrap();
         assert!(js.render_resource_is_known(&intercepted), "intercepted URL is settled as missing");
         assert!(js.render_resource_is_known(&plain));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborted_image_requests_never_reach_transport_or_retry_during_paint() {
+        use obscura_js::ops::InterceptResolution;
+        for mode in ["parser", "dynamic", "css"] {
+            let (address, _peak, _open, seen) = spawn_counting_svg_server(0, 4);
+            let image = format!("http://{address}/{mode}.svg");
+            let body = match mode {
+                "parser" => format!(r#"<img src="{image}">"#),
+                "css" => format!(r#"<div style="width:20px;height:10px;background-image:url({image})"></div>"#),
+                _ => String::new(),
+            };
+            let mut page = page_with_transport_and_body(mode, &format!("http://{address}/page"), "");
+            page.js.as_ref().unwrap().set_intercept_page_id(mode);
+            page.intercept_block_patterns = vec![image.clone()];
+            let mut requests = page.enable_interception();
+            page.js.as_mut().unwrap().set_dom(parse_html(&format!("<html><body>{body}</body></html>")));
+            page.js.as_mut().unwrap().run_page_init();
+            if mode == "dynamic" {
+                page.evaluate_script(&format!(r#"const image = new Image(); image.src = '{image}'; document.body.appendChild(image);"#)).unwrap();
+            }
+            let ((), paused) = tokio::join!(async {
+                for _ in 0..2 {
+                    page.prepare_screenshot_resources(1_000).await;
+                    page.settle_for_duration(50).await;
+                    assert!(page.screenshot((400.0, 300.0)).is_some());
+                }
+                assert!(seen.try_recv().is_err(), "an aborted {mode} image reached the HTTP sink");
+                if mode != "css" {
+                    assert_eq!(page.evaluate("document.images[0].naturalWidth"), serde_json::json!(0.0));
+                }
+                drop(page);
+            }, async {
+                let mut paused = Vec::new();
+                while let Some(request) = requests.recv().await {
+                    assert_eq!(request.url, image);
+                    assert_eq!(request.resource_type, "Image");
+                    paused.push(request.request_id);
+                    request.resolver.send(InterceptResolution::Fail { reason: "BlockedByClient".into() }).ok().unwrap();
+                }
+                paused
+            });
+            assert!(!paused.is_empty(), "{mode} image must pause before transport");
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_interception_continues_and_fulfills_with_one_request_identity() {
+        use obscura_js::ops::InterceptResolution;
+        for fulfill in [false, true] {
+            let (address, _peak, _open, seen) = spawn_counting_svg_server(0, 4);
+            let image = format!("http://{address}/image.svg");
+            let mut page = page_with_transport_and_body("image-resolution", &format!("http://{address}/page"), "");
+            page.js.as_ref().unwrap().set_intercept_page_id("image-resolution");
+            let mut requests = page.enable_interception();
+            page.js.as_mut().unwrap().set_dom(parse_html(&format!(r#"<html><body><img src="{image}"></body></html>"#)));
+            page.js.as_mut().unwrap().run_page_init();
+            let fulfilled = r#"<svg xmlns="http://www.w3.org/2000/svg" width="31" height="17"/>"#;
+            let ((events, bodies), paused) = tokio::join!(async {
+                page.prepare_screenshot_resources(1_000).await;
+                page.settle_for_duration(50).await;
+                assert_eq!(page.evaluate("document.images[0].naturalWidth"), serde_json::json!(if fulfill { 31.0 } else { 20.0 }));
+                page.sync_js_network_events();
+                let events: Vec<_> = page.network_events.iter().filter(|event| event.intercepted).map(|event| event.request_id.clone()).collect();
+                let bodies: Vec<_> = events.iter().map(|id| page.get_response_body(id).unwrap().body).collect();
+                drop(page);
+                (events, bodies)
+            }, async {
+                let mut paused = Vec::new();
+                while let Some(request) = requests.recv().await {
+                    assert_eq!(request.url, image);
+                    paused.push(request.request_id);
+                    let resolution = if fulfill { InterceptResolution::Fulfill {
+                        status: 200, headers: [("content-type".into(), "image/svg+xml".into())].into(),
+                        body: "ignored lossy view".into(), body_base64: BASE64.encode(fulfilled),
+                    } } else { InterceptResolution::Continue { url: None, method: None, headers: None, body: None } };
+                    request.resolver.send(resolution).ok().unwrap();
+                }
+                paused
+            });
+            assert!(!paused.is_empty(), "image must pause before its response is resolved");
+            assert_eq!(events, paused, "completion and retained body must use the live pause identity");
+            if fulfill {
+                assert!(seen.try_recv().is_err(), "fulfilled image must not reach transport");
+                assert!(bodies.iter().all(|body| body.as_slice() == fulfilled.as_bytes()));
+            } else {
+                assert!(seen.try_recv().unwrap().starts_with("GET /image.svg "));
+                assert!(seen.try_recv().is_err(), "continued image must not be fetched twice");
+            }
+        }
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercepted_image_rewrites_keep_the_private_network_gate() {
+        use obscura_js::ops::InterceptResolution;
+        let (address, _peak, _open, seen) = spawn_counting_svg_server(0, 4);
+        let mut page = page_with_transport_and_body("private-image-rewrite", "http://192.0.2.1/page", "");
+        page.http_client = Arc::new(obscura_net::ObscuraHttpClient::new());
+        page.js.as_ref().unwrap().set_http_client(page.http_client.clone());
+        page.js.as_ref().unwrap().set_intercept_page_id("private-image-rewrite");
+        let mut requests = page.enable_interception();
+        page.js.as_mut().unwrap().set_dom(parse_html(r#"<html><body><img src="http://192.0.2.1/image.svg"></body></html>"#));
+        page.js.as_mut().unwrap().run_page_init();
+        let ((), paused) = tokio::join!(async {
+            page.prepare_screenshot_resources(1_000).await;
+            page.settle_for_duration(50).await;
+            assert_eq!(page.evaluate("document.images[0].naturalWidth"), serde_json::json!(0.0));
+            assert!(seen.try_recv().is_err(), "private rewrite must never reach the sink");
+            drop(page);
+        }, async {
+            let mut paused = 0;
+            while let Some(request) = requests.recv().await {
+                paused += 1;
+                request.resolver.send(InterceptResolution::Continue { url: Some(format!("http://{address}/private.svg")),
+                    method: None, headers: None, body: None }).ok().unwrap();
+            }
+            paused
+        });
+        assert!(paused > 0, "the rewrite must actually be applied to an intercepted image");
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn intercepted_images_can_rewrite_between_http_and_https() {
+        use obscura_js::ops::InterceptResolution;
+        let (address, _peak, _open, seen) = spawn_counting_svg_server(0, 4);
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let source = format!("https://{}/source.svg", unused.local_addr().unwrap());
+        drop(unused);
+        let mut page = page_with_transport_and_body("image-scheme-rewrite", &format!("http://{address}/page"), "");
+        page.js.as_ref().unwrap().set_intercept_page_id("image-scheme-rewrite");
+        let mut requests = page.enable_interception();
+        page.js.as_mut().unwrap().set_dom(parse_html(&format!(r#"<html><body><img src="{source}"></body></html>"#)));
+        page.js.as_mut().unwrap().run_page_init();
+        let ((), paused) = tokio::join!(async {
+            page.prepare_screenshot_resources(1_000).await;
+            page.settle_for_duration(50).await;
+            assert_eq!(page.evaluate("document.images[0].naturalWidth"), serde_json::json!(20.0));
+            assert!(seen.try_recv().unwrap().starts_with("GET /target.svg "));
+            assert!(seen.try_recv().is_err(), "rewritten image must be fetched exactly once");
+            drop(page);
+        }, async {
+            let mut paused = 0;
+            while let Some(request) = requests.recv().await {
+                assert_eq!(request.url, source);
+                paused += 1;
+                request.resolver.send(InterceptResolution::Continue { url: Some(format!("http://{address}/target.svg")),
+                    method: None, headers: None, body: None }).ok().unwrap();
+            }
+            paused
+        });
+        assert_eq!(paused, 1, "the HTTPS source must pause before the HTTP rewrite");
     }
 
     #[cfg(feature = "render")]
@@ -11713,29 +13064,6 @@ impl From<ObscuraNetError> for PageError {
     fn from(e: ObscuraNetError) -> Self {
         PageError::NetworkError(e.to_string())
     }
-}
-
-/// Whether a Content-Type is text-like and can be stored/returned as a UTF-8
-/// string. Everything else (images, PDF, fonts, octet-stream) is binary and must
-/// be base64-encoded so Network.getResponseBody returns intact bytes.
-fn is_text_like_content_type(content_type: Option<&str>) -> bool {
-    let ct = match content_type {
-        Some(c) => c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase(),
-        // No Content-Type: assume text (matches the HTML-parse default).
-        None => return true,
-    };
-    if ct.is_empty() {
-        return true;
-    }
-    ct.starts_with("text/")
-        || ct == "application/json"
-        || ct == "application/xml"
-        || ct == "application/xhtml+xml"
-        || ct == "application/javascript"
-        || ct == "application/ecmascript"
-        || ct == "image/svg+xml"
-        || ct.ends_with("+json")
-        || ct.ends_with("+xml")
 }
 
 /// Lowercased MIME type of a Content-Type header, without parameters.
