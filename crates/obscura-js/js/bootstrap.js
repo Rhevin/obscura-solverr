@@ -18693,7 +18693,8 @@ globalThis.Worker = class Worker {
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
       postMessage: (msg) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
+        // Real trusted MessageEvent (origin '', source null), as in Chrome: challenge workers check these.
+        const evt = globalThis.__obscura_markTrusted(new MessageEvent('message', { data: msg }));
         if (worker.onmessage) worker.onmessage(evt);
         const ls = worker._listeners['message'] || [];
         for (const h of ls) h(evt);
@@ -18787,7 +18788,7 @@ globalThis.Worker = class Worker {
       if (worker._terminated || !worker._scope) return;
       const scope = worker._scope;
       try {
-        const event = { data };
+        const event = globalThis.__obscura_markTrusted(new MessageEvent('message', { data }));
         if (typeof scope.onmessage === 'function') scope.onmessage.call(scope, event);
         const evs = (scope._ev && scope._ev['message']) || [];
         for (const handler of evs.slice()) handler.call(scope, event);

@@ -8088,6 +8088,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn worker_messages_are_trusted_message_events() {
+        // Cloudflare Turnstile's worker only evals messages passing this exact check.
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("worker-message-event", r#"
+            globalThis.__workerEvent = null;
+            const source = "onmessage = e => { if (e.isTrusted && '' === e.origin && null === e.source) postMessage('accepted'); };";
+            const url = URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
+            const worker = new Worker(url);
+            worker.onmessage = e => {
+                __workerEvent = [e.data, e.isTrusted, e.origin, e.source, e instanceof MessageEvent];
+                worker.terminate();
+            };
+            worker.postMessage('go');
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerEvent").unwrap(),
+            serde_json::json!(["accepted", true, "", null, true])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn worker_scopes_keep_counters_and_handlers_independent() {
         let mut rt = setup_runtime("<html><body></body></html>");
         rt.execute_script(

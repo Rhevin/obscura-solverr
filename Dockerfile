@@ -19,6 +19,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY vendor/ vendor/
 COPY crates/obscura-dom/Cargo.toml       crates/obscura-dom/Cargo.toml
+COPY crates/obscura-ssrf/Cargo.toml      crates/obscura-ssrf/Cargo.toml
 COPY crates/obscura-net/Cargo.toml       crates/obscura-net/Cargo.toml
 COPY crates/obscura-browser/Cargo.toml   crates/obscura-browser/Cargo.toml
 COPY crates/obscura-cdp/Cargo.toml       crates/obscura-cdp/Cargo.toml
@@ -26,11 +27,12 @@ COPY crates/obscura-js/Cargo.toml        crates/obscura-js/Cargo.toml
 COPY crates/obscura-mcp/Cargo.toml       crates/obscura-mcp/Cargo.toml
 COPY crates/obscura-solverr/Cargo.toml   crates/obscura-solverr/Cargo.toml
 COPY crates/obscura-render/Cargo.toml    crates/obscura-render/Cargo.toml
+COPY crates/obscura-webgl/Cargo.toml     crates/obscura-webgl/Cargo.toml
 COPY crates/obscura-cli/Cargo.toml       crates/obscura-cli/Cargo.toml
 COPY crates/obscura/Cargo.toml           crates/obscura/Cargo.toml
 
 # Create stub src files so cargo can resolve the dependency graph
-RUN for crate in obscura-dom obscura-net obscura-browser obscura-cdp obscura-js obscura-mcp obscura-solverr obscura-render obscura; do \
+RUN for crate in obscura-dom obscura-ssrf obscura-net obscura-browser obscura-cdp obscura-js obscura-mcp obscura-solverr obscura-render obscura-webgl obscura; do \
         mkdir -p crates/$crate/src && echo "// stub" > crates/$crate/src/lib.rs; \
     done && \
     mkdir -p crates/obscura-cli/src && \
